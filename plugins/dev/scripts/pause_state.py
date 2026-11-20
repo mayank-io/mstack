@@ -7,7 +7,7 @@ Layout:
     <root>/.index/<session-id>          one line: the session name (lets a hook find it by id)
 
 What is recorded, per repo the session worked in:
-    owned worktrees    every non-primary worktree, or only those named with --owned.
+    owned worktrees    every non-primary worktree, or only those named with --owned; --no-owned records none.
                        Must be clean to pause; on resume, tip moved / dirty / missing refuses.
     primary checkout   recorded as a baseline (tip, plus a hash of its uncommitted files),
                        never required clean: the pause rules forbid touching it, and other
@@ -310,6 +310,8 @@ def main(argv: list[str] | None = None) -> int:
         if owned:
             p.add_argument("--owned", action="append",
                            help="branch name or worktree path the session owns; repeat. Default: every non-primary worktree")
+            p.add_argument("--no-owned", dest="owned", action="store_const", const=[],
+                           help="the session owns no worktree (its branches all landed): record none, claim none")
 
     p = sub.add_parser("snapshot"); repo_args(p, owned=False)
     p = sub.add_parser("dirty"); repo_args(p, owned=True)
