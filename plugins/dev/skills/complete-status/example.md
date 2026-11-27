@@ -14,7 +14,7 @@ An invented project ("Ledger import rewrite") owned by one session that also tra
 | 2 | Monthly close report | The month closes from the ledger in one command | report-main | ⏳ | Plan written, waits on milestone 3 | — |
 | 3 | Bank API live feed | Rows arrive daily without an export | — | ⏸ | Paused on the user's word 2026-10-30 | — |
 
-### Ledger import rewrite, detail
+### Project 1, Ledger import rewrite
 
 - ✅ Milestone 1, parse bank CSV exports into the common row format: landed 2026-11-02.
 - ✅ Milestone 2, match imported rows against existing ledger entries: landed 2026-11-09.
@@ -127,7 +127,7 @@ Next project: nightly import scheduling with failure alerts (milestone 4).
 | 2 | Monthly close report | The month closes from the ledger in one command | report-main | ⏳ | Plan written, waits on milestone 3 | — |
 | 3 | Bank API live feed | Rows arrive daily without an export | — | ⏸ | Paused on the user's word 2026-10-30 | — |
 
-### Ledger import rewrite, detail
+### Project 1, Ledger import rewrite
 
 - ✅ Milestone 1, parse bank CSV exports into the common row format: landed 2026-11-02.
 - ✅ Milestone 2, match imported rows against existing ledger entries: landed 2026-11-09.

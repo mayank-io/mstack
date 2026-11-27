@@ -46,11 +46,11 @@ The first table of every report, one row per project the program owns, including
 - **Goal** is what the project exists to achieve, in one plain sentence a reader outside the team understands ("research agents' corpus searches finish faster so readings end sooner"), never the mechanism.
 - **Where it stands** is one sentence: the current milestone or item and its state.
 - **Waiting on the user** lists the decision ids open for that project, or `—`.
-- The row set comes from the project list (Step 1 item 1). Paused and frozen projects are rows here, not an afterthought.
+- The row set, the names and the goals come from the project list (Step 1 item 1), a committed file; the report copies them and never rewrites a goal. A goal that reads wrong is fixed in that file first. Paused and frozen projects are rows here, not an afterthought.
 
 ### 3. Per-project detail
 
-Only for projects that moved since the last report or that wait on the user; an unchanged project has its §2 row and no section. For each such project, under a bold heading naming it:
+Only for projects that moved since the last report or that wait on the user; an unchanged project has its §2 row and no section. Each such project gets a bold heading of its §2 number and name (`**Project 2, Metal search daemon and reading performance**`), then:
 
 - **Completed milestones:** one line each (`✅ M1, <what it delivered>`).
 - **In-progress milestone(s):** a table, one row per task: `Item | Owner | State | Notes`.
