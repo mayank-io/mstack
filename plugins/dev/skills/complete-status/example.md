@@ -6,7 +6,15 @@ An invented project ("Ledger import rewrite") owned by one session that also tra
 
 **Ledger import rewrite: milestones 1 and 2 landed, milestone 3 is 3 of 5 tasks done, one item waits on you.**
 
-### Project milestones
+### Projects
+
+| # | Project | Goal | Owner sessions | State | Where it stands | Waiting on the user |
+|---|---|---|---|---|---|---|
+| 1 | Ledger import rewrite | Bank exports land in the ledger without hand-matching | ledger-main, devops | 🔄 | Milestone 3, 3 of 5 tasks done; chain 16 in flight | D83 |
+| 2 | Monthly close report | The month closes from the ledger in one command | report-main | ⏳ | Plan written, waits on milestone 3 | — |
+| 3 | Bank API live feed | Rows arrive daily without an export | — | ⏸ | Paused on the user's word 2026-10-30 | — |
+
+### Ledger import rewrite, detail
 
 - ✅ Milestone 1, parse bank CSV exports into the common row format: landed 2026-11-02.
 - ✅ Milestone 2, match imported rows against existing ledger entries: landed 2026-11-09.
@@ -111,7 +119,15 @@ Next project: nightly import scheduling with failure alerts (milestone 4).
 
 **Chain 16 landed: correction entries for confirmed mismatches (T33) are on main at `5b7e1d3`; chain 17 started for the unresolved-mismatch CSV report (T34).**
 
-### Project milestones
+### Projects
+
+| # | Project | Goal | Owner sessions | State | Where it stands | Waiting on the user |
+|---|---|---|---|---|---|---|
+| 1 | Ledger import rewrite | Bank exports land in the ledger without hand-matching | ledger-main, devops | 🔄 | Milestone 3, 4 of 5 tasks done; chain 17 in flight | D83 |
+| 2 | Monthly close report | The month closes from the ledger in one command | report-main | ⏳ | Plan written, waits on milestone 3 | — |
+| 3 | Bank API live feed | Rows arrive daily without an export | — | ⏸ | Paused on the user's word 2026-10-30 | — |
+
+### Ledger import rewrite, detail
 
 - ✅ Milestone 1, parse bank CSV exports into the common row format: landed 2026-11-02.
 - ✅ Milestone 2, match imported rows against existing ledger entries: landed 2026-11-09.
