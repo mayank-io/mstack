@@ -23,3 +23,6 @@ plugins/think/README.md	[a-z]+@gmail\.com
 internal/ref/*	[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+
 # The scanner's own tests are made of trigger strings.
 scripts/tests/test_check_personal_data.py	.+
+# The discipline's own name (Vedic astrology), not a project name.
+plugins/fetch/README.md	Vedic/Jyotish
+plugins/fetch/skills/vedic-chart/SKILL.md	Vedic/Jyotish

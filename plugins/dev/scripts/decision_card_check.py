@@ -6,10 +6,10 @@ up to the next heading of the same or a higher level. The shape it must have:
 
     **Decide.**                 one sentence in question form
     **What depends on it.**     table: Depends on | Today | After yes
-    **Impact of each option.**  table: # | Option | What happens | What is lost | Risk | Door
-                                recommended option first, labelled (rec); every Door cell
-                                starts `one-way` (say what cannot be undone) or `two-way`
-                                (say the way back)
+    **Impact of each option.**  table: # | Option | What happens | What is lost | Risk | One-way door?
+                                recommended option first, labelled (rec); every door cell
+                                starts `**Yes**` (then what cannot be undone) or `**No**`
+                                (then the way back), the word in bold
     **Why <n>.**                one paragraph
     background                  last
     **Answer [<tag>]:**         the reader's answer line
@@ -19,17 +19,20 @@ Failures (exit 1):
     decide-not-question       the Decide paragraph holds no question
     dependents-table-missing  no table under **What depends on it.** with Today and After columns
     options-table-missing     no table under **Impact of each option.**
-    door-column-missing       the options table has no Door column
-    door-value                a Door cell does not start with one-way or two-way
+    door-column-missing       the options table has no `One-way door?` column
+    door-value                a door cell does not start with **Yes** or **No** (bold required)
     bare-section-ref          a `§4` outside a markdown link (name the section in words, then link it)
     answer-line-missing       no **Answer [<tag>]:** line
     duplicate-d-number        the same D number twice on the page, or on the page and in its archive
 
 Warnings (exit 0 unless --strict):
     title-not-question, decide-extra-sentences (a parenthetical after the ? is not one),
-    options-columns, rec-not-first, door-no-detail, why-missing, prose-list (a sentence
+    options-columns, rec-not-first, why-missing, prose-list (a sentence
     outside Decide that reads as a list of four or more items and belongs in bullets; a
-    heuristic)
+    heuristic),
+    door-header-old (the column is headed `Door`, the earlier name), door-cell-old (a cell
+    starts `one-way` or `two-way`, the earlier wording), door-no-detail (nothing follows the
+    bold word)
 
 Output: one tab-separated row per finding on stdout
     <card> <fail|warn|pass> <rule> <line> <message>
@@ -50,7 +53,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 FAIL, WARN = "fail", "warn"
-DOOR_VALUES = ("one-way", "two-way")
+DOOR_HEADER, DOOR_HEADER_OLD = "one-way door?", "door"
+DOOR_CELL = re.compile(r"^\*\*(yes|no)[:.]?\*\*(.*)$", re.IGNORECASE | re.DOTALL)
+DOOR_CELL_OLD = ("one-way", "two-way")
+DOOR_DETAIL = {"yes": "what cannot be undone", "no": "the way back",
+               "one-way": "what cannot be undone", "two-way": "the way back"}
 EXPECTED_OPTION_COLUMNS = ("what happens", "what is lost", "risk")
 LIST_ITEM_MAX_WORDS = 6
 LIST_MIN_ITEMS = 4
@@ -262,19 +269,32 @@ def check_options(card: Card, blocks: list[Block]) -> None:
         card.add(WARN, "options-columns", table.line, "the options table lacks: " + ", ".join(missing))
     if rows and "(rec)" not in " ".join(rows[0][1]).lower():
         card.add(WARN, "rec-not-first", rows[0][0], "the first option row is not labelled (rec)")
-    if "door" not in names:
-        card.add(FAIL, "door-column-missing", table.line, "the options table has no Door column")
+    if DOOR_HEADER in names:
+        door = names.index(DOOR_HEADER)
+    elif DOOR_HEADER_OLD in names:
+        door = names.index(DOOR_HEADER_OLD)
+        card.add(WARN, "door-header-old", table.line, "the column is headed Door; the header is now `One-way door?`")
+    else:
+        card.add(FAIL, "door-column-missing", table.line, "the options table has no `One-way door?` column")
         return
-    door = names.index("door")
     for line, cells in rows:
-        value = plain(cells[door]) if door < len(cells) else ""
-        kind = next((d for d in DOOR_VALUES if value.startswith(d)), None)
-        if kind is None:
-            shown = value if len(value) <= 40 else value[:37] + "..."
-            card.add(FAIL, "door-value", line, f"Door is '{shown}'; it must start with one-way or two-way")
-        elif not value[len(kind):].strip(" .,:;"):
-            hint = "what cannot be undone" if kind == "one-way" else "the way back"
-            card.add(WARN, "door-no-detail", line, f"Door says {kind} without naming {hint}")
+        check_door_cell(card, line, cells[door].strip() if door < len(cells) else "")
+
+
+def check_door_cell(card: Card, line: int, cell: str) -> None:
+    match = DOOR_CELL.match(cell)
+    old = next((d for d in DOOR_CELL_OLD if plain(cell).startswith(d)), None)
+    if match:
+        word, rest = match.group(1).lower(), match.group(2)
+    elif old:
+        word, rest = old, plain(cell)[len(old):]
+        card.add(WARN, "door-cell-old", line, f"the door cell starts {old}; it now starts **Yes** or **No**")
+    else:
+        shown = cell if len(cell) <= 40 else cell[:37] + "..."
+        card.add(FAIL, "door-value", line, f"the door cell is '{shown}'; it must start with **Yes** or **No**")
+        return
+    if not rest.strip(" .,:;*_"):
+        card.add(WARN, "door-no-detail", line, f"the door cell says {word} without naming {DOOR_DETAIL[word]}")
 
 
 def check_section_refs(card: Card) -> None:

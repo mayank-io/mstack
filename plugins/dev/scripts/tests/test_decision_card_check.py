@@ -32,10 +32,10 @@ PASSING = """\
 
 **Impact of each option.**
 
-| # | Option | What happens | What is lost | Risk | Door |
+| # | Option | What happens | What is lost | Risk | One-way door? |
 |---|---|---|---|---|---|
-| 1 | Move now (rec) | export runs on the new queue tonight | the old queue's dashboards | a slow first run | two-way: point the job back at the old queue |
-| 2 | Drop the old queue too | as 1, and the old queue is deleted | its run history | none found | one-way: the run history cannot be restored |
+| 1 | Move now (rec) | export runs on the new queue tonight | the old queue's dashboards | a slow first run | **No**: point the job back at the old queue |
+| 2 | Drop the old queue too | as 1, and the old queue is deleted | its run history | none found | **Yes**: the run history cannot be restored |
 
 **Why 1.** The new queue retried every failed run in the measurement of 2026-01-05 (40 of 40). Cost is separate: about one day of work.
 
@@ -74,9 +74,10 @@ FAILURES = [
     ("dependents-table-missing", "| Depends on D7 | Today | After yes |", "| Thing | Before | Later |"),
     ("dependents-table-missing", "**What depends on it.**", "**Dependents.**"),
     ("options-table-missing", "**Impact of each option.**", "**Options.**"),
-    ("door-column-missing", "| Risk | Door |", "| Risk | Undo |"),
-    ("door-value", "| two-way: point the job back at the old queue |", "| reversible |"),
-    ("door-value", "| one-way: the run history cannot be restored |", "| |"),
+    ("door-column-missing", "| Risk | One-way door? |", "| Risk | Undo |"),
+    ("door-value", "| **No**: point the job back at the old queue |", "| reversible |"),
+    ("door-value", "| **No**: point the job back at the old queue |", "| No: point the job back |"),
+    ("door-value", "| **Yes**: the run history cannot be restored |", "| |"),
     ("bare-section-ref", "**Why 1.** The new queue", "**Why 1.** Per §4.2 the new queue"),
     ("bare-section-ref", "Move the nightly export to the new queue?", "Move the export as §4 says?"),
     ("answer-line-missing", "**Answer [ab]:**", "Answer:"),
@@ -98,7 +99,11 @@ WARNINGS = [
     ("decide-extra-sentences", "queue-layout))?", "queue-layout))? The rest assumes yes."),
     ("options-columns", "| What is lost | Risk |", "| Cost | Risk |"),
     ("rec-not-first", "Move now (rec)", "Move now"),
-    ("door-no-detail", "| two-way: point the job back at the old queue |", "| *two-way* |"),
+    ("door-no-detail", "| **No**: point the job back at the old queue |", "| **No** |"),
+    ("door-no-detail", "| **Yes**: the run history cannot be restored |", "| **Yes**: |"),
+    ("door-header-old", "| Risk | One-way door? |", "| Risk | Door |"),
+    ("door-cell-old", "| **No**: point the job back at the old queue |", "| two-way: point the job back at the old queue |"),
+    ("door-cell-old", "| **Yes**: the run history cannot be restored |", "| *one-way*, the run history is gone |"),
     ("why-missing", "**Why 1.** The", "The"),
     ("prose-list", "Background: the old queue was set up before retries existed.",
      "Background: the old queue has dashboards, alerts, a retry script, a run log and a pager rule."),
@@ -256,5 +261,17 @@ def test_parenthetical_after_the_question_is_part_of_the_sentence(tmp_path, caps
 def test_decide_paragraph_is_exempt_from_prose_list(tmp_path, capsys):
     text = PASSING.replace("does it move to the new queue as designed",
                            "do the export, the alerts, the retry script, the run log and the pager rule move as designed")
+    assert run(tmp_path, text) == 0
+    assert rules(capsys, "warn") == []
+
+
+def test_old_door_word_without_detail_gets_both_warnings(tmp_path, capsys):
+    text = PASSING.replace("| **No**: point the job back at the old queue |", "| two-way |")
+    assert run(tmp_path, text) == 0
+    assert rules(capsys, "warn") == ["door-cell-old", "door-no-detail"]
+
+
+def test_bold_colon_inside_the_emphasis_is_accepted(tmp_path, capsys):
+    text = PASSING.replace("| **No**: point the job back at the old queue |", "| **No:** point the job back |")
     assert run(tmp_path, text) == 0
     assert rules(capsys, "warn") == []
