@@ -51,7 +51,7 @@ If JSON is malformed, warn the user (e.g., "feedback-tags.json is invalid JSON, 
 
 For each tag from the loaded config, search the document case-insensitively for the bracketed pattern. For example, if tags `REV` and `EXT` are configured, search for `[REV]`, `[rev]`, `[Rev]`, `[EXT]`, `[ext]`, `[Ext]`, etc.
 
-Use the Grep tool with the `-i` flag, or `grep -i "\[mk\]"` style commands. Aggregate matches across all configured tags.
+Use the Grep tool with the `-i` flag, or `grep -i "\[rev\]"` style commands. Aggregate matches across all configured tags.
 
 If no matches found for any tag, tell the user: "No comments found for any configured tag: TAG1, TAG2, …" listing the configured tag prefixes, and stop.
 
@@ -62,49 +62,28 @@ For each match, draft the proposed change. Use the per-tag `from`, `content`, an
 - For tags with `action` like "Apply edits as written" → propose the literal edit, framed as "applying as instructed."
 - For tags with `action` like "Treat as suggestions; flag for discussion" → propose options, alternatives, or open the comment as a question for the user.
 
+**Rendering rule.** Proposed text is emitted as markdown, never inside a fenced block, so tables, headings and lists render in the console. Fence only code that the proposed text itself contains. For a modified passage, show it under two sub-headings `Before` and `After` as markdown, not as two fences.
+
 ## Plan Format
 
-Group comments by tag. Present like this:
+Group comments by tag. Emit the plan as markdown directly in the reply: the plan as a whole is never wrapped in a fenced block. Its structure, in order:
 
-```
-## Feedback Review Plan
+1. A heading: `## Feedback Review Plan`.
+2. For each tag, a heading naming the tag, who it is from and its action: `### Tag [REV] (from: Document author — apply as written)`.
+3. Under the tag, for each comment:
+   - A heading: `#### Comment 1 (Line X): <the comment text>`.
+   - The label `**Proposed Change**:` followed by the actual content that will be added or changed, as markdown:
+     - A new section: the complete section text.
+     - A modified passage: a `Before` sub-heading with the full current text, then an `After` sub-heading with the full new text.
+     - A suggestion-style tag: the proposal, then each alternative.
+   - `**Impact**:` how this affects other sections.
+   - `**Note**:` any clarifying question the comment raises (suggestion-style tags; leave out when there is none).
+   - A horizontal rule before the next comment.
+4. `## Summary of Changes`: a bullet list of all major changes, grouped by tag if helpful.
+5. `## Questions for Clarification`: a bullet list of any ambiguous feedback that needs clarification.
+6. The closing line: `Please review and approve, or provide additional guidance.`
 
-### Tag `[REV]` (from: Document author — apply as written)
-
-#### Comment 1 (Line X): [REV comment text]
-**Proposed Change**:
-
-[Show the ACTUAL content that will be added/changed, not a description]
-[Include full sections, code blocks, paragraphs - everything that will change]
-[If adding a new section, show the complete section text]
-[If modifying text, show the full before/after]
-
-**Impact**: [How this affects other sections]
-
----
-
-### Tag `[REV]` (from: External reviewer — flag for discussion)
-
-#### Comment 1 (Line Y): [REV comment text]
-**Proposed Change**:
-
-[For suggestion-style tags, show the proposal AND any alternatives]
-
-**Impact**: [How this affects other sections]
-**Note**: [Any clarifying question raised by the suggestion]
-
-[... continue for all tags and comments ...]
-
-## Summary of Changes
-- [List all major changes, grouped by tag if helpful]
-
-## Questions for Clarification
-- [Any ambiguous feedback that needs clarification]
-
-Please review and approve, or provide additional guidance.
-```
-
-**IMPORTANT**: Under "Proposed Change", always show the complete, actual content that will be added or modified. Do not just describe what will be changed — show the exact text, code, sections, or paragraphs that will appear in the document.
+**IMPORTANT**: Under "Proposed Change", always show the complete, actual content that will be added or modified. Do not just describe what will be changed — show the exact text, code, sections, or paragraphs that will appear in the document. Proposed text is emitted as markdown, never inside a fenced block, so tables, headings and lists render in the console. Fence only code that the proposed text itself contains. For a modified passage, show it under two sub-headings `Before` and `After` as markdown, not as two fences.
 
 ## Step 3: Wait for approval
 
