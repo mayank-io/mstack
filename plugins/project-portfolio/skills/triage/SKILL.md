@@ -49,6 +49,7 @@ For `route`: one line, `<type> → <target_page or area or unassigned>` plus `he
 | 0 | done |
 | 2 | bad arguments or config (message on stderr) |
 | 4 | the daily note has no heading block, the day's note is missing and so is the template, or the write failed (`log` only); nothing is left behind, never a made-up note |
+| 7 | the daily note changed between the read and the write (`log` only); nothing written, re-run once |
 | 9 | unexpected failure; paste the traceback |
 
 Full contract: the plugin README, section "Triage".

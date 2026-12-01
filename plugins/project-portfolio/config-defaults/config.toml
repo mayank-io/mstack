@@ -1,5 +1,6 @@
 # project-portfolio: per-user configuration, seeded to ~/.mstack/project-portfolio/config.toml by ccimprove:setup-config.
-# Fill in vault.path (and vault.git_dir if you keep a mirror). Every key is required; a missing one stops the command.
+# Fill in vault.path (and vault.git_dir if you keep a mirror). Every key in [vault], [pages] and the first four of [vocab]
+# is required; a missing one stops the command. [triage], [weekly] and the per-type vocabularies are optional.
 
 [vault]
 path = "/absolute/path/to/your/vault"
@@ -21,6 +22,13 @@ statuses = ["active", "paused", "icebox", "completed", "archived"]
 areas = ["personal", "family", "work"]
 history_heading = "## Status history"
 inputs_heading = "## Inputs"
+# Optional (M3): status vocabularies of the note types the weekly decisions change, and who may sign a history row.
+# These are the defaults when absent. Each list must keep the words the scripts rely on: task_statuses inbox, todo, dropped;
+# idea_statuses and lesson_statuses inbox, dropped; bys user. An unknown key under [vocab] is refused (a typo is not a default).
+task_statuses = ["inbox", "todo", "in-progress", "done", "dropped", "handed-off"]
+idea_statuses = ["inbox", "exploring", "promoted", "parked", "dropped"]
+lesson_statuses = ["inbox", "proposed", "approved", "promoted", "dropped"]
+bys = ["user", "weekly", "triage", "user via weekly"]
 
 # Optional. Capture triage (project-portfolio:triage): every key below has this default when absent.
 # type_aliases adds words to the built-in ones (clip; idea; bizidea, biz idea, business idea; lesson, lesson learned;
@@ -32,3 +40,12 @@ ideas_dir = "Notes/Projects/Ideas"
 lessons_dir = "Notes/Projects/Lessons"
 biz_ideas_dir = "Notes"
 daily_template = "Templates/Daily Note Template.md"
+
+# Optional (M3). The weekly report: where the files go and the thresholds. Every key below has this default when absent.
+[weekly]
+dir = "Notes/Projects/Weekly"
+stale_task_days = 60
+proposal_cap = 10
+hygiene_cap = 10
+excerpt_lines = 60
+quiet_minutes = 30

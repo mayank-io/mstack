@@ -16,6 +16,8 @@ every file atomically, then releases the lock.
 Subcommands: set-status, set-milestone, set-program, set-area, archive, lint
 (checks every page; writes nothing; exit 1 on any ERROR) and register (writes the
 generated register page; no tag, since a generated page needs no restore point).
+The transitions themselves live in ``portfolio_transitions.py`` so other commands
+(the weekly decisions) can run them in-process.
 
 All vault-specific values come from ``~/.mstack/project-portfolio/config.toml``
 (override with ``--config``). The keys are listed in ``config-defaults/config.toml``
@@ -27,7 +29,10 @@ Exit codes
   2  bad arguments, config or page (nothing written)
   3  no change needed
   4  vault, page or daily note not in a writable state (nothing written, or restored)
-  5  mirror locked or git failure before any write
+  5  mirror locked by another writer (nothing written)
+  6  git failure on the mirror before any write
+  7  a file changed between the plan and the write (nothing written, re-run)
+  8  a generated input was refused (weekly model pack, heading check)
   9  unexpected failure
 """
 from __future__ import annotations
@@ -36,124 +41,20 @@ import argparse
 import datetime as dt
 import sys
 import traceback
-from dataclasses import dataclass
 from pathlib import Path
 
-# Layout: this file is the CLI and the transitions; portfolio_core.py holds config, frontmatter,
-# history, daily note, mirror and the writer; portfolio_report.py holds the inventory, lint and register.
+# Layout: this file is the CLI; portfolio_transitions.py holds the page transitions and the apply flow; portfolio_core.py
+# holds config, frontmatter, history, daily note, mirror and the writer; portfolio_report.py holds inventory, lint and register.
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # sibling modules, also under python -I / -P
 
-from portfolio_core import (  # noqa: E402
-    DEFAULT_CONFIG, Change, Config, MirrorLock, Page, PortfolioError, escape_cell, find_page, format_history_row, format_wikilink,
-    format_yaml_scalar, insert_daily_line, insert_history_row, load_config, newest_history_row, parse_link_target, read_exact,
-    reject_control_chars, resolve_daily_note_path, tag_mirror, validate_git_dir, verify_unchanged, write_changes,
-)
+from portfolio_core import DEFAULT_CONFIG, PortfolioError, load_config, validate_git_dir, write_changes  # noqa: E402
 from portfolio_report import lint_vault, parse_date, plan_register  # noqa: E402
+from portfolio_transitions import Plan, run_plan, transition  # noqa: E402
 
 
-def apply_transition(cfg: Config, page: Page, field_name: str, new: str, reason: str, by: str, today: str) -> tuple[str, str]:
-    """Apply one owned-key change to the page in memory. Returns (old, new) as plain values."""
-    if page.get("type") == "program" and field_name in ("status", "milestone"):
-        raise PortfolioError(2, f"{page.basename}: program pages carry no {field_name}")
-    new = new.strip()
-    if not new:
-        raise PortfolioError(2, f"{field_name} must not be empty")
-    if field_name == "status" and new not in cfg.statuses:
-        raise PortfolioError(2, f"status {new!r} not in vocab.statuses {cfg.statuses}")
-    if field_name == "area" and new not in cfg.areas:
-        raise PortfolioError(2, f"area {new!r} not in vocab.areas {cfg.areas}")
-    old = page.get(field_name)
-    old_cmp = parse_link_target(old) if field_name == "program" else (old or "")
-    new_cmp = parse_link_target(new) if field_name == "program" else new
-    if field_name == "program":
-        target = find_page(cfg, new_cmp)
-        if target.get("type") != "program":
-            raise PortfolioError(2, f"{target.basename} is not a program page (type: program)")
-        if target.path.resolve() == page.path.resolve():
-            raise PortfolioError(2, f"{page.basename}: a page cannot be its own program")
-        chain, cur = [target.basename], target
-        while cur.has("program"):
-            parent = parse_link_target(cur.get("program"))
-            try:
-                parent_page = find_page(cfg, parent) if parent else None
-            except PortfolioError:
-                break
-            if parent_page is not None and parent_page.path.resolve() == page.path.resolve():
-                raise PortfolioError(2, f"{page.basename}: setting program [[{target.basename}]] would create a program cycle ({' -> '.join([page.basename] + chain + [page.basename])})")
-            if parent_page is None or parent_page.basename in chain:
-                break
-            chain.append(parent_page.basename)
-            cur = parent_page
-        new_cmp = target.basename
-    if old_cmp == new_cmp:
-        # Unchanged value: exit 3 unless the history disagrees (no row, or newest row's To differs), which is the
-        # migration and hand-edit repair case; then the row is written and the key is left as it is.
-        row = newest_history_row(page, cfg.history_heading, field_name)
-        recorded = row["to"].split(":", 1)[1].strip() if row and row["to"].startswith(field_name + ":") else None
-        if recorded == new_cmp:
-            raise PortfolioError(3, f"{page.basename}: {field_name} is already {new_cmp!r}")
-        old_cmp = recorded if recorded is not None else ""
-        if field_name == "status" and parse_date(page.get("status_since")) is None:
-            page.set("status_since", today)
-        insert_history_row(page, cfg.history_heading, format_history_row(today, field_name, old_cmp, new_cmp, reason + " (recorded; value unchanged)", by))
-        return old_cmp, new_cmp
-    if field_name == "status":
-        page.set("status", new)
-        page.set("status_since", today)
-    elif field_name == "area":
-        page.set("area", new)
-    elif field_name == "program":
-        page.set("program", format_wikilink(new_cmp))
-    elif field_name == "milestone":
-        page.set("milestone", format_yaml_scalar(new))
-    else:
-        raise PortfolioError(2, f"unknown field {field_name}")
-    insert_history_row(page, cfg.history_heading, format_history_row(today, field_name, old_cmp, new_cmp, reason, by))
-    return old_cmp, new_cmp
-
-
-@dataclass
-class Plan:
-    changes: list[Change]
-    daily_line: str          # without the tag suffix
-
-
-def plan_changes(cfg: Config, args: argparse.Namespace, today: str) -> Plan:
-    for label, val in (("--reason", args.reason), ("--by", args.by), ("value", getattr(args, "value", "") or "")):
-        reject_control_chars(label, val)
-        if label != "value" and not val.strip():
-            raise PortfolioError(2, f"{label} must not be empty")
-    page = find_page(cfg, args.page)
-    before = page.text
-    reason, by = args.reason, args.by
-    if args.command == "set-status":
-        if args.value.strip() == "archived":
-            raise PortfolioError(2, "use the archive command for status archived; it also moves the page")
-        field_name, value = "status", args.value
-    elif args.command == "archive":
-        field_name, value = "status", "archived"
-    else:
-        field_name, value = args.command.split("-", 1)[1], args.value
-    if args.command == "archive" and page.get("type") == "program":
-        raise PortfolioError(2, f"{page.basename}: program pages are not archived; archive or move their leaves and delete the program page by hand")
-    outside_archive = cfg.archived.resolve() not in page.path.resolve().parents
-    if args.command == "archive" and page.get("status") == "archived" and outside_archive:
-        old = new = "archived"   # already archived in frontmatter: only the move is missing, no history row
-        field_name = "moved"
-    else:
-        old, new = apply_transition(cfg, page, field_name, value, reason, by, today)
-    new_path = None
-    if args.command == "archive" and outside_archive:
-        new_path = cfg.archived / page.path.name   # a file already there makes find_page ambiguous, so it cannot be reached here; verify_unchanged guards the race
-    changes = [Change(page.path, before, page.render(), new_path)]
-    dpath = resolve_daily_note_path(cfg, today)
-    if not dpath.is_file():
-        raise PortfolioError(4, f"daily note missing: {dpath}; create it from the template first")
-    dtext = read_exact(dpath)
-    esc = escape_cell
-    line = f"- project-portfolio | [[{esc(page.basename)}]] | {field_name}: {esc(old or '—')} → {esc(new)} | {esc(reason)} | {esc(by)}"
-    changes.append(Change(dpath, dtext, insert_daily_line(dtext, cfg.daily_notes_heading, line)))
-    return Plan(changes, line)
+def plan_from_args(cfg, args: argparse.Namespace, today: str) -> Plan:
+    """The parsed subcommand as one typed ``transition`` call."""
+    return transition(cfg, args.command, args.page, getattr(args, "value", "") or "", args.reason, args.by, today)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -174,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("page", help="page basename, with or without the prefix")
         sp.add_argument("value")
         sp.add_argument("--reason", required=True)
-        sp.add_argument("--by", default="user", help="user | weekly | triage | session:<name>")
+        sp.add_argument("--by", default="user", help="one of vocab.bys (user | weekly | triage | user via weekly) or session:<name>")
     sp = sub.add_parser("archive", help="status archived and move the page to the archived folder", parents=[common])
     sp.add_argument("page")
     sp.add_argument("--reason", required=True)
@@ -213,28 +114,8 @@ def main(argv: list[str] | None = None) -> int:
             write_changes([change])   # a generated page needs no restore point, so no tag or lock
             print("applied", file=sys.stderr)
             return 0
-        plan = plan_changes(cfg, args, today)
-        if not args.apply:
-            for c in plan.changes:
-                sys.stdout.write(c.diff())
-            print(f"dry-run: {len(plan.changes)} file(s) would change; the daily line gains ' | tag <name>' when a mirror is configured; re-run with --apply", file=sys.stderr)
-            return 0
-        if git_dir is None:
-            for c in plan.changes:
-                sys.stdout.write(c.diff())
-            write_changes(plan.changes)
-            print("applied; no mirror tag (vault.git_dir is empty)", file=sys.stderr)
-            return 0
-        with MirrorLock(git_dir):
-            verify_unchanged(plan.changes)   # before git is touched, so a stale plan leaves no orphan commit or tag
-            tag = tag_mirror(cfg, args.command, [c.path for c in plan.changes])
-            print(f"restore point: tag {tag} on the mirror", file=sys.stderr)
-            daily = plan.changes[-1]   # the daily line names the restore point, so it is finalised after tagging
-            daily.after = insert_daily_line(daily.before, cfg.daily_notes_heading, f"{plan.daily_line} | tag {tag}")
-            for c in plan.changes:
-                sys.stdout.write(c.diff())
-            write_changes(plan.changes)
-        print("applied", file=sys.stderr)
+        plan = plan_from_args(cfg, args, today)
+        run_plan(cfg, plan, git_dir, args.apply)
         return 0
     except PortfolioError as e:
         print(f"portfolio: {e}", file=sys.stderr)

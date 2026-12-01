@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import portfolio as pf  # noqa: E402
 import portfolio_core as pc  # noqa: E402
 import portfolio_report as pr  # noqa: E402
+import portfolio_transitions as pt  # noqa: E402
 
 TODAY = "2026-12-01"
 
@@ -457,8 +458,8 @@ def test_inline_comment_is_not_part_of_the_value(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     p = vault / "Notes/Projects/Project - Example.md"
     p.write_text(PAGE.replace("status: active", "status: active # active | paused | icebox"))
-    rc, _, err = run(cfg, "set-status", "Example", "active", "--reason", "r", capsys=capsys)
-    assert rc == 0 and "status: active -> active" not in err   # already active; the comment is not compared; only the row is recorded
+    rc, out, err = run(cfg, "set-status", "Example", "active", "--reason", "r", capsys=capsys)
+    assert rc == 0 and "-status:" not in out and "(recorded; value unchanged)" in out   # already active; the comment is not compared; only the row is recorded
     rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and "status: paused # active | paused | icebox\n" in page_text(vault)
     assert f"| {TODAY} | status: active | status: paused | r | user |" in page_text(vault)
@@ -495,14 +496,14 @@ def test_find_page_refuses_other_note_types(tmp_path, capsys):
 def test_edit_during_run_is_detected_and_nothing_written(tmp_path, capsys, monkeypatch):
     vault, cfg = make_vault(tmp_path)
     page = vault / "Notes/Projects/Project - Example.md"
-    original = pf.write_changes
+    original = pt.write_changes
 
     def racing(changes):
         page.write_text(PAGE + "\nnew line typed meanwhile\n")
         return original(changes)
-    monkeypatch.setattr(pf, "write_changes", racing)
+    monkeypatch.setattr(pt, "write_changes", racing)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
-    assert rc == 4 and "changed since the plan" in err
+    assert rc == 7 and "changed since the plan" in err
     assert page.read_text() == PAGE + "\nnew line typed meanwhile\n" and daily_text(vault) == DAILY
 
 
@@ -605,7 +606,7 @@ def test_history_block_is_not_inserted_inside_a_code_fence(tmp_path):
     page = pc.Page.read(p)
     pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
     text = page.render()
-    assert text.index("## Status history") > text.index("```bash") and text.endswith("| d | f | t | r | b |")
+    assert text.index("## Status history") > text.index("```bash") and text.endswith("| d | f | t | r | b |\n")
 
 
 def test_interrupt_between_writes_rolls_back(tmp_path, capsys, monkeypatch):
@@ -706,12 +707,12 @@ def test_vault_path_not_a_directory_is_4(tmp_path, capsys):
     assert rc == 4 and "not a directory" in err
 
 
-def test_git_dir_not_a_git_dir_is_5(tmp_path, capsys):
+def test_git_dir_not_a_git_dir_is_6(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     (tmp_path / "plain").mkdir()
     cfg.write_text(cfg.read_text().replace('git_dir = ""', f'git_dir = "{tmp_path / "plain"}"'))
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
-    assert rc == 5 and "not a git dir" in err
+    assert rc == 6 and "not a git dir" in err
 
 
 def test_git_failure_releases_lock_and_writes_nothing(tmp_path, capsys, monkeypatch):
@@ -724,16 +725,16 @@ def test_git_failure_releases_lock_and_writes_nothing(tmp_path, capsys, monkeypa
         return real(git_dir, work_tree, *args)
     monkeypatch.setattr(pc, "run_git", failing)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
-    assert rc == 5 and "fatal: boom" in err
+    assert rc == 6 and "fatal: boom" in err
     assert not (tmp_path / "mirror.git" / "writer.lock").exists() and page_text(vault) == PAGE
 
 
 def test_unexpected_exception_is_9_and_oserror_is_4(tmp_path, capsys, monkeypatch):
     vault, cfg = make_vault(tmp_path)
-    monkeypatch.setattr(pf, "plan_changes", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
+    monkeypatch.setattr(pf, "plan_from_args", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
     assert rc == 9 and "exit 9" in err
-    monkeypatch.setattr(pf, "plan_changes", lambda *a: (_ for _ in ()).throw(OSError("y")))
+    monkeypatch.setattr(pf, "plan_from_args", lambda *a: (_ for _ in ()).throw(OSError("y")))
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
     assert rc == 4 and "file error" in err
 
@@ -975,7 +976,7 @@ def test_edit_under_lock_leaves_no_commit_or_tag(tmp_path, capsys, monkeypatch):
         return original(self)
     monkeypatch.setattr(pc.MirrorLock, "__enter__", racing)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
-    assert rc == 4 and "changed since the plan" in err
+    assert rc == 7 and "changed since the plan" in err
     assert mirror_git(tmp_path, "tag") == "" and mirror_git(tmp_path, "rev-list", "--count", "HEAD").strip() == "1"
     assert not (tmp_path / "mirror.git" / "writer.lock").exists()
 
@@ -1006,7 +1007,7 @@ def test_archive_destination_appearing_is_refused(tmp_path, capsys, monkeypatch)
         return original(changes)
     monkeypatch.setattr(pc, "verify_unchanged", racing)
     rc, _, err = run(cfg, "archive", "Example", "--reason", "r", "--apply", capsys=capsys)
-    assert rc == 4 and "appeared since the plan" in err and page_text(vault) == PAGE
+    assert rc == 7 and "appeared since the plan" in err and page_text(vault) == PAGE
 
 
 def test_run_git_ignores_inherited_git_env_and_literal_pathspecs(tmp_path, capsys, monkeypatch):
@@ -1039,7 +1040,9 @@ def test_run_git_ignores_inherited_git_env_and_literal_pathspecs(tmp_path, capsy
 def test_restore_deletes_a_file_that_did_not_exist(tmp_path):
     p = tmp_path / "new.md"
     p.write_text("x")
-    assert pc._restore([pc.Change(p, "", "x")]) == [] and not p.exists()
+    assert pc._restore([pc.Change(p, "", "x")]) == [] and p.read_text() == ""   # "" is a real empty file by the time _restore runs
+    p.write_text("y")
+    assert pc._restore([pc.Change(p, None, "y")]) == [] and not p.exists()
 
 
 def test_mode_is_preserved_and_new_files_get_umask_mode(tmp_path, capsys):
@@ -1529,15 +1532,15 @@ def test_history_heading_without_table_variants(tmp_path):
     p.write_text("---\ntype: project\n---\n\n# T\n\n## Status history")
     page = pc.Page.read(p)
     pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
-    assert page.render().endswith("## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | f | t | r | b |")
+    assert page.render().endswith("## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | f | t | r | b |")   # no final newline in, none out
 
 
-def test_git_missing_is_exit_5(tmp_path, capsys, monkeypatch):
+def test_git_missing_is_exit_6(tmp_path, capsys, monkeypatch):
     vault, cfg = make_vault(tmp_path, git=True)
     monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
     (tmp_path / "empty-bin").mkdir()
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
-    assert rc == 5 and "git is not installed" in err and page_text(vault) == PAGE
+    assert rc == 6 and "git is not installed" in err and page_text(vault) == PAGE
 
 
 def test_staged_then_reverted_page_still_gets_a_tag(tmp_path, capsys):
@@ -1608,7 +1611,7 @@ def test_new_history_table_goes_before_notes_or_at_the_end(tmp_path):
     p.write_text("---\ntype: project\n---\n\n# T\n\n## Overview\n\nbody\n")
     page = pc.Page.read(p)
     pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
-    assert page.render().endswith("body\n\n## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | f | t | r | b |")
+    assert page.render().endswith("body\n\n## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | f | t | r | b |\n")
 
 
 def test_malformed_triage_section_stops_every_command(tmp_path):
@@ -1616,3 +1619,734 @@ def test_malformed_triage_section_stops_every_command(tmp_path):
     _, cfg = make_vault(tmp_path)
     cfg.write_text(cfg.read_text() + '\n[triage]\nbogus = 1\n')
     assert pf.main(["--config", str(cfg), "lint"]) == 2
+
+
+# ------------------------------------------------------------ 6a: core additions ----
+TASK = """---
+type: task
+project: "[[Project - Example]]"
+status: todo
+priority: low
+created: 2026-09-07
+aliases:
+  - Ticker watch
+---
+
+# Add TICK to watchlist
+
+## Notes
+"""
+
+IDEA = """---
+type: idea
+status: inbox
+aliases:
+  - "Lookup alias"
+---
+
+# Lookup table
+"""
+
+
+def make_notes(vault: Path) -> None:
+    (vault / "Notes/Projects/Tasks").mkdir(parents=True, exist_ok=True)
+    (vault / "Notes/Projects/Ideas").mkdir(parents=True, exist_ok=True)
+    (vault / "Notes/Projects/Lessons").mkdir(parents=True, exist_ok=True)
+    (vault / "Notes/Projects/Tasks/Add TICK to watchlist.md").write_text(TASK)
+    (vault / "Notes/Projects/Ideas/Lookup table.md").write_text(IDEA)
+
+
+def load(cfg: Path) -> pc.Config:
+    return pc.load_config(cfg)
+
+
+# find_note: 12
+def test_find_note_by_stem(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    assert pc.find_note(load(cfg), "Add TICK to watchlist", ("task",)).basename == "Add TICK to watchlist"
+
+
+def test_find_note_by_alias_case_folded(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    assert pc.find_note(load(cfg), "ticker WATCH", ("task",)).basename == "Add TICK to watchlist"
+
+
+def test_find_note_accepts_every_link_form(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    c = load(cfg)
+    for form in ("[[Lookup table]]", "[[Lookup table|shown as]]", "[[Lookup table#Heading]]", "Lookup table.md", "Lookup table.MD", "[[Notes/Projects/Ideas/Lookup table]]", "[[Lookup table.md ]]", "[[Lookup table.md | alias]]"):
+        assert pc.find_note(c, form, ("idea",)).basename == "Lookup table", form
+
+
+def test_find_note_nfc_and_whitespace(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    (vault / "Notes/Projects/Ideas/Caf\u00e9 idea.md").write_text(IDEA)   # composed e-acute on disk
+    assert pc.find_note(load(cfg), "cafe\u0301   IDEA", ("idea",)).basename == "Caf\u00e9 idea"   # decomposed, extra spaces
+
+
+def test_find_note_stem_match_beats_an_alias_collision(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    (vault / "Notes/Projects/Ideas/Other.md").write_text(IDEA.replace('"Lookup alias"', '"Lookup table"'))   # alias equal to A's stem
+    assert pc.find_note(load(cfg), "Lookup table", ("idea",)).basename == "Lookup table"
+
+
+def test_find_note_two_alias_hits_are_ambiguous_and_name_both(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    (vault / "Notes/Projects/Ideas/Second.md").write_text(IDEA.replace('"Lookup alias"', '"Ticker watch"'))
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.find_note(load(cfg), "Ticker watch", ("task", "idea"))
+    assert e.value.code == 2 and "ambiguous" in str(e.value) and "Second.md" in str(e.value) and "Add TICK" in str(e.value)
+
+
+def test_find_note_wrong_type_is_filtered_before_ambiguity(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    (vault / "Notes/Projects/Ideas/Second.md").write_text(IDEA.replace('"Lookup alias"', '"Ticker watch"'))
+    assert pc.find_note(load(cfg), "Ticker watch", ("idea",), dirs=("Notes/Projects/Tasks", "Notes/Projects/Ideas")).basename == "Second"
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.find_note(load(cfg), "Add TICK to watchlist", ("idea",), dirs=("Notes/Projects/Tasks",))
+    assert e.value.code == 2 and "is type 'task', not idea" in str(e.value)
+
+
+def test_find_note_searches_only_the_type_dirs(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.find_note(load(cfg), "Add TICK to watchlist", ("idea",))   # the task lives in Tasks, not Ideas
+    assert e.value.code == 2 and "no idea note named" in str(e.value)
+
+
+def test_find_note_missing_empty_and_bad_type(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.find_note(load(cfg), "Nope", ("task", "idea", "lesson"))
+    assert e.value.code == 2 and "no task or idea or lesson note named 'Nope'" in str(e.value)
+    with pytest.raises(pc.PortfolioError):
+        pc.find_note(load(cfg), "   ", ("task",))
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.find_note(load(cfg), "x", ("project",))
+    assert "unknown note type" in str(e.value)
+
+
+def test_find_note_unreadable_match_is_reported_not_skipped(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    (vault / "Notes/Projects/Ideas/Broken.md").write_text("---\ntype: idea\naliases: [\n---\n")
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.find_note(load(cfg), "Broken", ("idea",))
+    assert "cannot be read" in str(e.value)
+
+
+def test_find_note_untyped_note_is_wrong_type_not_unreadable(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    (vault / "Notes/Projects/Ideas/Untyped.md").write_text("---\naliases: [\"Lookup table\"]\n---\n")
+    c = load(cfg)
+    assert pc.find_note(c, "Lookup table", ("idea",)).basename == "Lookup table"   # the stem match wins; the untyped alias hit does not abort
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.find_note(c, "Untyped", ("idea",))
+    assert "is type None, not idea" in str(e.value)
+
+
+def test_find_note_ignores_files_outside_the_vault_and_dedupes_overlapping_dirs(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    (tmp_path / "outside.md").write_text(IDEA.replace("Lookup alias", "Planted"))
+    (vault / "Notes/Projects/Ideas/link.md").symlink_to(tmp_path / "outside.md")
+    c = load(cfg)
+    with pytest.raises(pc.PortfolioError):
+        pc.find_note(c, "Planted", ("idea",))
+    idx = pc.NoteIndex.build(c, ("Notes/Projects", "Notes/Projects/Ideas"))
+    assert len([e for e in idx.entries if e.stem_key == "lookup table"]) == 1
+    with pytest.raises(pc.PortfolioError):
+        pc.NoteIndex.build(c, ("../x",))
+
+
+def test_find_note_reuses_a_matching_index(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    make_notes(vault)
+    c = load(cfg)
+    idx = pc.NoteIndex.build(c, pc.note_dirs_for(c, ("task", "idea", "lesson")))
+    (vault / "Notes/Projects/Tasks/Later task.md").write_text(TASK.replace("Ticker watch", "Later alias"))
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.find_note(c, "Later task", ("task",), index=idx)   # the superset index is reused and does not know the new file
+    assert "no task note named" in str(e.value)
+    assert pc.find_note(c, "Later task", ("task",)).basename == "Later task"   # a fresh index sees it
+    assert pc.find_note(c, "Lookup table", ("idea",), index=idx).basename == "Lookup table"   # subset of the index's dirs
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.find_note(c, "Lookup table", ("idea",), index=idx, dirs=("Notes/Projects/Tasks",))   # filtered to the given dir
+    assert "no idea note named" in str(e.value)
+
+
+# ensure_daily_note: 6
+def test_ensure_daily_note_existing_file_is_the_base(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    d = pc.ensure_daily_note(load(cfg), TODAY)
+    assert d.before == DAILY and d.text == DAILY and d.path == vault / "Daily Notes" / f"{TODAY}.md"
+
+
+def test_ensure_daily_note_missing_comes_from_the_template(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Daily Notes" / f"{TODAY}.md").unlink()
+    (vault / "Templates").mkdir()
+    (vault / "Templates/Daily Note Template.md").write_text("\ufeff---\ntags: [daily]\ndate: {{date}}\n---\n## Notes\n\n## Tomorrow\n")
+    d = pc.ensure_daily_note(load(cfg), TODAY)
+    assert d.before is None and f"date: {TODAY}" in d.text and not d.text.startswith("\ufeff")
+
+
+def test_ensure_daily_note_template_without_heading_gets_it_in_its_own_eol(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Daily Notes" / f"{TODAY}.md").unlink()
+    (vault / "Templates").mkdir()
+    (vault / "Templates/Daily Note Template.md").write_bytes(b"# {{date}}\r\n")
+    d = pc.ensure_daily_note(load(cfg), TODAY)
+    assert d.text == f"# {TODAY}\r\n\r\n## Notes\r\n"
+    assert pc.insert_daily_line(d.text, "## Notes", "- x").endswith("## Notes\r\n\r\n- x\r\n")
+
+
+def test_ensure_daily_note_heading_inside_a_fence_or_frontmatter_does_not_count(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Daily Notes" / f"{TODAY}.md").unlink()
+    (vault / "Templates").mkdir()
+    (vault / "Templates/Daily Note Template.md").write_text("---\n## Notes\n---\n```\n## Notes\n```\n")
+    d = pc.ensure_daily_note(load(cfg), TODAY)
+    assert d.text.endswith("```\n\n## Notes\n") and "- x" in pc.insert_daily_line(d.text, "## Notes", "- x")
+
+
+def test_ensure_daily_note_missing_template_is_4_and_the_cli_creates_the_note(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Daily Notes" / f"{TODAY}.md").unlink()
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.ensure_daily_note(load(cfg), TODAY)
+    assert e.value.code == 4 and "daily note missing" in str(e.value) and "template is missing" in str(e.value)
+    (vault / "Templates").mkdir()
+    (vault / "Templates/Daily Note Template.md").write_text("## Notes\n")
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 0 and daily_text(vault) == "## Notes\n\n- project-portfolio | [[Project - Example]] | status: active \u2192 paused | r | user\n"
+
+
+def test_daily_note_appearing_between_plan_and_write_is_7(tmp_path, capsys, monkeypatch):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Daily Notes" / f"{TODAY}.md").unlink()
+    (vault / "Templates").mkdir()
+    (vault / "Templates/Daily Note Template.md").write_text("## Notes\n")
+    original = pt.write_changes
+
+    def racing(changes):
+        (vault / "Daily Notes" / f"{TODAY}.md").write_text("## Notes\n\n- typed by hand meanwhile\n")
+        return original(changes)
+    monkeypatch.setattr(pt, "write_changes", racing)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 7 and "appeared since the plan" in err
+    assert daily_text(vault) == "## Notes\n\n- typed by hand meanwhile\n" and page_text(vault) == PAGE
+
+
+# iter_history_rows / iter_dated_lines: 8
+HIST = PAGE + """
+## Status history
+
+| Date | From | To | Reason | By |
+|---|---|---|---|---|
+| 2026-12-01 | status: paused | status: active | back \\| forth | user |
+| 2026-11-30 | status: \u2014 | status: paused | first row | session:example |
+| not a row |
+| 2026-11-29 | a | b | c | d | e |
+```
+| 2026-11-29 | status: x | status: y | fenced | user |
+```
+
+## Inputs
+
+- 2026-12-01 \u00b7 [[Clip A]] \u00b7 answers "x"
+- 2026-13-01 \u00b7 bad date
+- not dated
+- 2026-11-30 - [[Clip B]] - dash separator
+- 2026-11-29 bare separator
+- 2026-11-28
+
+## Notes
+"""
+
+
+def test_iter_history_rows_in_file_order_skipping_fences_junk_and_six_cell_rows():
+    page = pc.Page.parse(Path("p.md"), HIST)
+    rows = list(pc.iter_history_rows(page, "## Status history"))
+    assert [r["date"] for r in rows] == ["2026-12-01", "2026-11-30"]
+    assert rows[0]["reason"] == "back | forth" and rows[1]["from"] == "status: \u2014"
+
+
+def test_iter_history_rows_without_heading_is_empty_and_crlf_works():
+    assert list(pc.iter_history_rows(pc.Page.parse(Path("p.md"), PAGE), "## Status history")) == []
+    assert len(list(pc.iter_history_rows(pc.Page.parse(Path("p.md"), HIST.replace("\n", "\r\n")), "## Status history"))) == 2
+
+
+def test_newest_history_row_still_filters_by_field():
+    page = pc.Page.parse(Path("p.md"), HIST)
+    assert pc.newest_history_row(page, "## Status history", "status")["to"] == "status: active"
+    assert pc.newest_history_row(page, "## Status history", "milestone") is None
+
+
+def test_iter_dated_lines_accepts_every_separator_and_trims():
+    page = pc.Page.parse(Path("p.md"), HIST)
+    got = list(pc.iter_dated_lines(page, "## Inputs"))
+    assert got == [(dt.date(2026, 12, 1), '[[Clip A]] \u00b7 answers "x"'), (dt.date(2026, 11, 30), "[[Clip B]] - dash separator"),
+                   (dt.date(2026, 11, 29), "bare separator"), (dt.date(2026, 11, 28), "")]
+
+
+def test_iter_dated_lines_skips_a_fenced_dated_line():
+    text = HIST.replace("- not dated\n", "- not dated\n```\n- 2026-12-02 \u00b7 fenced\n```\n")
+    assert all(d != dt.date(2026, 12, 2) for d, _ in pc.iter_dated_lines(pc.Page.parse(Path("p.md"), text), "## Inputs"))
+
+
+def test_iter_dated_lines_stops_at_the_next_heading_of_the_same_level():
+    text = HIST.replace("## Notes\n", "## Notes\n\n- 2026-12-01 \u00b7 not an input\n")
+    page = pc.Page.parse(Path("p.md"), text)
+    assert len(list(pc.iter_dated_lines(page, "## Inputs"))) == 4
+
+
+def test_iter_dated_lines_crlf_and_missing_heading():
+    page = pc.Page.parse(Path("p.md"), HIST.replace("\n", "\r\n"))
+    assert len(list(pc.iter_dated_lines(page, "## Inputs"))) == 4
+    assert list(pc.iter_dated_lines(page, "## Nope")) == []
+
+
+@pytest.mark.parametrize("line", ["- 2030-01-01 - far future", "- 2030-01-01: colon", "- 2030-01-01, comma", "- 2030-01-01—em dash", "- 2030-01-01 bare", "- 2030-01-01"])
+def test_compute_last_touched_accepts_every_separator_it_always_did(tmp_path, line):
+    f = tmp_path / "p.md"
+    f.write_text(PAGE + f"\n## Inputs\n\n{line}\n")
+    assert pr.compute_last_touched(pc.Page.read(f), [], "## Inputs") == dt.date(2030, 1, 1)
+
+
+def test_dated_line_needs_a_word_boundary_after_the_date(tmp_path):
+    f = tmp_path / "p.md"
+    f.write_text(PAGE + "\n## Inputs\n\n- 2030-01-012 not a date\n- 2030-01-01x neither\n")
+    assert list(pc.iter_dated_lines(pc.Page.read(f), "## Inputs")) == []
+
+
+def test_parse_date_lives_in_core_and_report_reexports():
+    assert pc.parse_date("2026-02-30") is None and pc.parse_date("2026-12-01") == dt.date(2026, 12, 1) and pr.parse_date is pc.parse_date
+
+
+# escape_untrusted: 14
+@pytest.mark.parametrize("raw,expected", [
+    ("# heading", "&#35; heading"),
+    ("## 10. Decisions and overrides", "&#35;# 10. Decisions and overrides"),
+    ("- status x paused", "&#45; status x paused"),
+    ("  > quoted", "&gt; quoted"),
+    ("| a | b |", "&#124; a | b |"),
+    ("1. item", "1&#46; item"),
+    ("2) item", "2&#41; item"),
+    ("---", "&#45;--"),
+    ("***", "&#42;**"),
+    ("===", "&#61;=="),
+    ("```python", "&#96;``python"),
+    ("<div>x</div>", "&lt;div>x&lt;/div>"),
+    ("%%hidden%%", "&#37;&#37;hidden&#37;&#37;"),
+    ("a %%% hidden %%% b", "a &#37;&#37;&#37; hidden &#37;&#37;&#37; b"),
+    ("x [[[Note]]", "x &#91;&#91;&#91;Note]]"),
+    ("see ^blk-1 and ^[inline note]", "see &#94;blk-1 and &#94;&#91;inline note]"),
+    ("plain text with - dash inside, 1.5 ratio, a#b, #1", "plain text with - dash inside, 1.5 ratio, a#b, #1"),
+    ("\t# tab heading", "&#35; tab heading"),
+    ("    # four spaces", "&#35; four spaces"),
+    ("~~~", "&#126;~~"),
+    ("==", "&#61;="),
+    ("--", "&#45;-"),
+    ("_ _ _", "&#95; _ _"),
+    ("[foo]: http://x", "&#91;foo]: http://x"),
+    ("[^1]: footnote", "&#91;&#94;1]: footnote"),
+    ("a <span hidden>X</span> b", "a &lt;span hidden>X&lt;/span> b"),
+    ("x #inbox and #ai/agents but not #1 or a#b", "x &#35;inbox and &#35;ai/agents but not #1 or a#b"),
+    ("&#35; already escaped", "&#35; already escaped"),
+    ("$$", "&#36;&#36;"),
+    (">", "&gt;"),
+    ("|", "&#124;"),
+    ("--- | ---", "&#45;-- | ---"),
+    (":--- | :---", "&#58;--- | :---"),
+    ("-|-", "&#45;|-"),
+    ("$$ x = 1 $$ and $5", "&#36;&#36; x = 1 &#36;&#36; and &#36;5"),
+    ("#1abc #_tag x #2026review but #123 and #1.5", "&#35;1abc &#35;_tag x &#35;2026review but #123 and #1.5"),
+])
+def test_escape_untrusted_block_starters(raw, expected):
+    assert pc.escape_untrusted(raw) == expected
+    assert pc.escape_untrusted(expected) == expected   # idempotent on every case
+
+
+def test_escape_untrusted_breaks_links_embeds_comments_checkboxes_and_invisibles():
+    out = pc.escape_untrusted("see [[Project - X]] <!-- decisions 2026-W49 abc --> - [x] 1 \u00b7 tick ![img](http://h/a.png) [ ] box\nnext\x00line\u2028z\u200bw\x85")
+    for bad in ("[[", "<!--", "[x]", "[ ]", "![", "\n", "\x00", "\u2028", "\u200b", "\x85"):
+        assert bad not in out, bad
+    assert "Project - X" in out and "tick" in out and "img" in out
+
+
+def test_escape_untrusted_is_idempotent_composes_with_escape_cell_and_handles_empty():
+    once = pc.escape_untrusted("# h [[x]] | a \\ b")
+    assert pc.escape_untrusted(once) == once
+    cell = pc.escape_cell(once)
+    assert pc.split_row(f"| {cell} | z |") == [once, "z"]
+    assert pc.escape_untrusted("") == "" and pc.escape_untrusted("   \t ") == ""
+
+
+def test_escape_untrusted_strips_zero_width_before_matching_so_nothing_hides_a_marker():
+    assert pc.escape_untrusted("<\u200b!-- decisions") == "&lt;!-- decisions"
+    assert pc.escape_untrusted("[\u200b[Page]]") == "&#91;&#91;Page]]"
+    assert pc.escape_untrusted("a\U000e0041\U000e0042b\u2066c\u3164d\u034fe") == "abcde"   # tag characters, bidi isolate, fillers
+    assert pc.escape_untrusted("a\x9bb\x80c") == "a b c"   # C1 controls
+
+
+def test_archive_then_anything_else_in_one_set_is_refused_and_a_second_archive_is_3(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    c = load(cfg)
+    ws = pt.WorkingSet(c, TODAY)
+    pt.transition(c, "archive", "Example", "", "r", "user", TODAY, ws)
+    with pytest.raises(pc.PortfolioError) as e:
+        pt.transition(c, "set-status", "Example", "active", "r", "user", TODAY, ws)
+    assert e.value.code == 2 and "archives the page" in str(e.value)
+    with pytest.raises(pc.PortfolioError) as e:
+        pt.transition(c, "archive", "Example", "", "r", "user", TODAY, ws)
+    assert e.value.code == 3
+    assert len(ws.daily_lines) == 1
+
+
+def test_program_cycle_through_a_pending_edit_is_refused(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    c = load(cfg)
+    ws = pt.WorkingSet(c, TODAY)
+    pt.transition(c, "set-program", "Program - Tooling", "Program - Platform", "r", "user", TODAY, ws)
+    with pytest.raises(pc.PortfolioError) as e:
+        pt.transition(c, "set-program", "Program - Platform", "Program - Tooling", "r", "user", TODAY, ws)
+    assert e.value.code == 2 and "cycle" in str(e.value)
+
+
+# optional config sections: 9
+def test_config_defaults_for_weekly_and_note_vocab(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    c = load(cfg)
+    assert c.weekly.weekly_dir == "Notes/Projects/Weekly" and c.weekly.stale_task_days == 60 and c.weekly.quiet_minutes == 30
+    assert c.statuses_for("task") == pc.NOTE_VOCAB_DEFAULTS["task_statuses"] and "user via weekly" in c.bys
+
+
+def test_config_weekly_section_overrides_and_validates(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    cfg.write_text(cfg.read_text() + '\n[weekly]\ndir = "Weekly"\nstale_task_days = 30\n')
+    c = load(cfg)
+    assert c.weekly.weekly_dir == "Weekly" and c.weekly.stale_task_days == 30 and c.weekly.proposal_cap == 10
+
+
+@pytest.mark.parametrize("snippet,msg", [
+    ('[weekly]\nstale_task_days = 0\n', "positive integer"),
+    ('[weekly]\nstale_task_days = true\n', "positive integer"),
+    ('[weekly]\ndir = "/abs"\n', "relative path"),
+    ('[weekly]\ndir = "../x"\n', "relative path"),
+    ('[weekly]\nbogus = 1\n', "unknown keys"),
+    ('[weekly]\ndir = "Notes/Projects/Tasks"\n', "overlaps triage.tasks_dir"),
+    ('[weekly]\ndir = "Notes/Projects/Ideas/Weekly"\n', "overlaps triage.ideas_dir"),
+])
+def test_config_weekly_section_rejects_bad_values(tmp_path, snippet, msg):
+    vault, cfg = make_vault(tmp_path)
+    cfg.write_text(cfg.read_text() + "\n" + snippet)
+    with pytest.raises(pc.PortfolioError) as e:
+        load(cfg)
+    assert e.value.code == 2 and msg in str(e.value)
+
+
+def test_config_note_vocab_override_required_words_and_typos(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    cfg.write_text(cfg.read_text().replace('inputs_heading = "## Inputs"', 'inputs_heading = "## Inputs"\ntask_statuses = ["inbox", "todo", "done", "dropped"]'))
+    assert load(cfg).statuses_for("task") == ["inbox", "todo", "done", "dropped"]
+    cfg.write_text(cfg.read_text().replace('task_statuses = ["inbox", "todo", "done", "dropped"]', 'task_statuses = ["inbox", "done"]'))
+    with pytest.raises(pc.PortfolioError) as e:
+        load(cfg)
+    assert "must include 'todo', 'dropped'" in str(e.value)
+    cfg.write_text(cfg.read_text().replace('task_statuses = ["inbox", "done"]', 'task_status = ["inbox", "done"]'))
+    with pytest.raises(pc.PortfolioError) as e:
+        load(cfg)
+    assert "unknown keys: task_status" in str(e.value)
+    cfg.write_text(cfg.read_text().replace('task_status = ["inbox", "done"]', 'bys = []'))
+    with pytest.raises(pc.PortfolioError) as e:
+        load(cfg)
+    assert "non-empty list" in str(e.value)
+    cfg.write_text(cfg.read_text().replace('bys = []', 'bys = ["user", "user"]'))
+    with pytest.raises(pc.PortfolioError) as e:
+        load(cfg)
+    assert "lists a word twice" in str(e.value)
+
+
+def test_config_statuses_for_unknown_type(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    with pytest.raises(pc.PortfolioError):
+        load(cfg).statuses_for("project")
+
+
+def test_config_weekly_dir_outside_vault_via_symlink(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    (tmp_path / "elsewhere").mkdir()
+    (vault / "Notes/Projects/Weekly").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(pc.PortfolioError) as e:
+        load(cfg)
+    assert "weekly.dir resolves outside" in str(e.value)
+
+
+# typed transitions: 11
+def test_transition_returns_a_plan_with_the_daily_note(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    plan = pt.transition(load(cfg), "set-status", "Example", "paused", "r", "user", TODAY)
+    assert isinstance(plan, pt.Plan) and plan.command == "set-status" and plan.daily.path == vault / "Daily Notes" / f"{TODAY}.md"
+    assert plan.daily_lines[0].startswith("- project-portfolio | [[Project - Example]] | status: active \u2192 paused")
+    assert page_text(vault) == PAGE   # planned, not written
+
+
+def test_transition_unknown_command_and_archive_ignores_value(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    with pytest.raises(pc.PortfolioError) as e:
+        pt.transition(load(cfg), "set-colour", "Example", "x", "r", "user", TODAY)
+    assert e.value.code == 2 and "unknown command" in str(e.value)
+    plan = pt.transition(load(cfg), "archive", "Example", "ignored", "r", "user", TODAY)
+    assert plan.changes[0].new_path == vault / "Notes/Projects/Archived/Project - Example.md"
+
+
+def test_transition_enforces_by_vocabulary(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    c = load(cfg)
+    for ok in ("user", "weekly", "triage", "user via weekly", "session:morning"):
+        pt.transition(c, "set-status", "Example", "paused", "r", ok, TODAY)
+    for bad in ("robot", "session:", "Session:x"):
+        with pytest.raises(pc.PortfolioError) as e:
+            pt.transition(c, "set-status", "Example", "paused", "r", bad, TODAY)
+        assert e.value.code == 2 and "vocab.bys" in str(e.value)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--by", "robot", capsys=capsys)
+    assert rc == 2 and page_text(vault) == PAGE
+
+
+def test_two_transitions_compose_on_one_working_set(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path, git=True)
+    c = load(cfg)
+    ws = pt.WorkingSet(c, TODAY)
+    pt.transition(c, "set-status", "Example", "paused", "first", "user", TODAY, ws)
+    plan = pt.transition(c, "set-milestone", "Example", "ship", "second", "user", TODAY, ws)
+    assert len(plan.changes) == 2 and len(plan.daily_lines) == 2 and plan.command == "set-status+set-milestone"
+    pt.run_plan(c, plan, pc.validate_git_dir(c), apply=True)
+    page = page_text(vault)
+    assert "status: paused" in page and 'milestone: "ship"' in page and page.count("| 2026-12-01 |") == 2
+    daily = daily_text(vault)
+    assert daily.count("| tag pre-set-status+set-milestone-") == 2 and "status: active \u2192 paused" in daily and "milestone: \u2014 \u2192 ship" in daily
+
+
+def test_daily_note_without_the_heading_leaves_the_working_set_unchanged(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Daily Notes" / f"{TODAY}.md").write_text("no heading here\n")
+    c = load(cfg)
+    ws = pt.WorkingSet(c, TODAY)
+    with pytest.raises(pc.PortfolioError) as e:
+        pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, ws)
+    assert e.value.code == 4 and ws.daily_lines == [] and ws.texts == {} and ws.commands == []
+
+
+def test_transition_validates_today_and_the_working_set_date(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    c = load(cfg)
+    for bad in ("../../evil", "2026-13-01", "today"):
+        with pytest.raises(pc.PortfolioError) as e:
+            pt.transition(c, "set-status", "Example", "paused", "r", "user", bad)
+        assert e.value.code == 2 and "real YYYY-MM-DD" in str(e.value)
+    with pytest.raises(pc.PortfolioError) as e:
+        pt.transition(c, "set-status", "Example", "paused", "r", "user", "2026-12-02", pt.WorkingSet(c, TODAY))
+    assert e.value.code == 2 and "differs from the working set" in str(e.value)
+
+
+def test_archive_of_a_page_already_in_the_archive_dir_still_blocks_later_transitions(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Notes/Projects/Archived").mkdir(exist_ok=True)
+    (vault / "Notes/Projects/Project - Example.md").rename(vault / "Notes/Projects/Archived/Project - Example.md")
+    c = load(cfg)
+    ws = pt.WorkingSet(c, TODAY)
+    plan = pt.transition(c, "archive", "Example", "", "r", "user", TODAY, ws)
+    assert plan.changes[0].new_path is None and "status: active → archived" in plan.daily_lines[0]
+    with pytest.raises(pc.PortfolioError) as e:
+        pt.transition(c, "set-milestone", "Example", "x", "r", "user", TODAY, ws)
+    assert e.value.code == 2 and "archives the page" in str(e.value)
+
+
+def test_write_changes_restores_an_existing_empty_file_and_creates_a_missing_one_exclusively(tmp_path):
+    empty = tmp_path / "empty.md"
+    empty.write_text("")
+    missing = tmp_path / "new.md"
+    blocker = tmp_path / "blocked.md"
+    changes = [pc.Change(empty, "", "filled"), pc.Change(missing, "", "created"), pc.Change(blocker, "", "x")]
+    blocker.write_text("appeared")   # after the plan, before the write
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.write_changes(changes)
+    assert e.value.code == 7 and "since the plan" in str(e.value)
+    assert empty.read_text() == "" and not missing.exists() and blocker.read_text() == "appeared"
+    changes = [pc.Change(empty, "", "filled"), pc.Change(missing, "", "created")]
+    pc.write_changes(changes)
+    assert empty.read_text() == "filled" and missing.read_text() == "created"
+
+
+def test_write_changes_link_race_is_7_and_rolls_back(tmp_path, monkeypatch):
+    a = tmp_path / "a.md"
+    a.write_text("one")
+    new = tmp_path / "new.md"
+    real_link = pc.os.link
+
+    def racing_link(src, dst, *args, **kw):
+        Path(dst).write_text("raced")   # appears between verify_unchanged and the link
+        return real_link(src, dst, *args, **kw)
+    monkeypatch.setattr(pc.os, "link", racing_link)
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.write_changes([pc.Change(a, "one", "two"), pc.Change(new, None, "x")])
+    assert e.value.code == 7 and a.read_text() == "one" and new.read_text() == "raced"
+
+
+def test_insert_daily_line_skips_frontmatter_closed_with_dots():
+    text = "---\ntitle: x\n...\n## Notes\n"
+    out = pc.insert_daily_line(text, "## Notes", "- x")
+    assert out == "---\ntitle: x\n...\n## Notes\n\n- x\n"
+
+
+def test_ensure_daily_note_directory_at_the_path_is_4(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Daily Notes" / f"{TODAY}.md").unlink()
+    (vault / "Daily Notes" / f"{TODAY}.md").mkdir()
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.ensure_daily_note(load(cfg), TODAY)
+    assert e.value.code == 4 and "not a regular file" in str(e.value)
+
+
+def test_failed_transition_leaves_the_working_set_unchanged(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    c = load(cfg)
+    ws = pt.WorkingSet(c, TODAY)
+    pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, ws)
+    with pytest.raises(pc.PortfolioError):
+        pt.transition(c, "set-status", "Example", "running", "r", "user", TODAY, ws)
+    assert len(ws.daily_lines) == 1 and "status: paused" in ws.texts[vault / "Notes/Projects/Project - Example.md"]
+
+
+def test_run_plan_dry_run_prints_and_writes_nothing(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    c = load(cfg)
+    pt.run_plan(c, pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY), None, apply=False)
+    out = capsys.readouterr()
+    assert "+status: paused" in out.out and "dry-run" in out.err and page_text(vault) == PAGE
+
+
+def test_run_plan_finds_the_daily_change_by_path_not_position(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path, git=True)
+    c = load(cfg)
+    plan = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY)
+    plan.changes.reverse()   # daily note first: the tag must still land on the daily line
+    pt.run_plan(c, plan, pc.validate_git_dir(c), apply=True)
+    assert "| tag pre-set-status-" in daily_text(vault) and "status: paused" in page_text(vault)
+
+
+def test_run_plan_tags_even_when_the_same_line_already_sits_in_the_note(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path, git=True)
+    c = load(cfg)
+    plan = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY)
+    (vault / "Daily Notes" / f"{TODAY}.md").write_text(DAILY.replace("- [[Some note]] | a line the user wrote", plan.daily_lines[0]))
+    plan2 = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY)   # replanned on the new base
+    pt.run_plan(c, plan2, pc.validate_git_dir(c), apply=True)
+    daily = daily_text(vault)
+    assert daily.count(plan.daily_lines[0]) == 2 and daily.count("| tag pre-set-status-") == 1
+
+
+def test_run_plan_daily_change_missing_is_9_and_leaves_no_tag(tmp_path):
+    vault, cfg = make_vault(tmp_path, git=True)
+    c = load(cfg)
+    plan = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY)
+    plan.changes = plan.changes[:1]
+    with pytest.raises(pc.PortfolioError) as e:
+        pt.run_plan(c, plan, pc.validate_git_dir(c), apply=True)
+    assert e.value.code == 9 and page_text(vault) == PAGE
+    tags = subprocess.run(["git", "--git-dir", str(tmp_path / "mirror.git"), "tag"], capture_output=True, text=True).stdout
+    assert tags.strip() == ""
+
+
+def test_plan_from_args_matches_transition(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    import argparse
+    ns = argparse.Namespace(command="set-milestone", page="Example", value="ship", reason="r", by="user")
+    plan = pf.plan_from_args(load(cfg), ns, TODAY)
+    assert "milestone: \u2014 \u2192 ship" in plan.daily_lines[0]
+
+
+def test_cli_output_lines_are_unchanged_for_existing_users(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path, git=True)
+    rc, out, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 0 and "restore point: tag pre-set-status-" in err and err.rstrip().endswith("applied") and "+status: paused" in out
+    rc, out, err = run(cfg, "set-status", "Example", "active", "--reason", "r", capsys=capsys)
+    assert rc == 0 and err.startswith("dry-run: 2 file(s) would change")
+
+
+# exit codes 6 and 7: 4
+def test_run_git_timeout_is_6(tmp_path, monkeypatch):
+    vault, cfg = make_vault(tmp_path, git=True)
+
+    def slow(*a, **k):
+        raise subprocess.TimeoutExpired("git", 120)
+    monkeypatch.setattr(pc.subprocess, "run", slow)
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.run_git(tmp_path / "mirror.git", vault, "status")
+    assert e.value.code == 6 and "did not finish" in str(e.value)
+
+
+def test_tag_mirror_commit_failure_is_6(tmp_path, monkeypatch):
+    vault, cfg = make_vault(tmp_path, git=True)
+    c = load(cfg)
+    (vault / "Notes/Projects/Project - Example.md").write_text(PAGE + "edit\n")
+    real = pc.run_git
+
+    def failing(git_dir, work_tree, *args):
+        if "commit" in args:
+            return subprocess.CompletedProcess(args, 1, "", "fatal: commit")
+        return real(git_dir, work_tree, *args)
+    monkeypatch.setattr(pc, "run_git", failing)
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.tag_mirror(c, "x", [vault / "Notes/Projects/Project - Example.md"])
+    assert e.value.code == 6
+
+
+def test_verify_unchanged_is_7_for_every_race(tmp_path):
+    f = tmp_path / "a.md"
+    f.write_text("one")
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.verify_unchanged([pc.Change(f, "other", "x")])
+    assert e.value.code == 7
+    g = tmp_path / "b.md"
+    g.write_text("exists")
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.verify_unchanged([pc.Change(f, "one", "x", new_path=g)])
+    assert e.value.code == 7 and "appeared" in str(e.value)
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.verify_unchanged([pc.Change(g, None, "x")])
+    assert e.value.code == 7 and "appeared" in str(e.value)
+    pc.verify_unchanged([pc.Change(tmp_path / "new.md", None, "x")])
+
+
+def test_history_table_appended_at_the_end_keeps_the_final_newline():
+    page = pc.Page.parse(Path("p.md"), "---\ntype: project\n---\n\n# Example\n\nbody\n")
+    pc.insert_history_row(page, "## Status history", "| 2026-12-01 | a | b | c | d |")
+    out = page.render()
+    assert out.endswith("| 2026-12-01 | a | b | c | d |\n") and "\n\n\n" not in out
+    crlf = pc.Page.parse(Path("p.md"), "---\r\ntype: project\r\n---\r\n\r\n# Example\r\n\r\nbody\r\n")
+    pc.insert_history_row(crlf, "## Status history", "| r |")
+    assert crlf.render().endswith("| r |\r\n")
+
+
+def test_mirror_lock_stays_5(tmp_path):
+    gd = tmp_path / "mirror.git"
+    gd.mkdir()
+    lock = gd / "writer.lock"
+    lock.mkdir()
+    (lock / "owner").write_text(f"{os.getpid()}\n")
+    with pytest.raises(pc.PortfolioError) as e:
+        with pc.MirrorLock(gd):
+            pass
+    assert e.value.code == 5

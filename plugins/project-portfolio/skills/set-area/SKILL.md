@@ -39,8 +39,10 @@ Changing a program's area without its leaves makes `lint` report every leaf as m
 | 0 | done, or the dry-run diff was printed | report it |
 | 2 | bad argument, config, page or value; nothing written | quote the message: it names the key, page or value |
 | 3 | the value is already set and the history row agrees | say so; nothing to do. When the key is right but the history has no row or disagrees, the same command records the row instead (reason suffixed `(recorded; value unchanged)`), which is how lint findings on pre-script pages are repaired |
-| 4 | a file changed mid-run, the write failed and was rolled back, the daily note is missing, or a config or permissions problem | `changed since the plan` or `originals were restored`: re-run once. `daily note missing` or `no '<heading>' block`: create today's daily note by the vault's convention, then re-run. Anything else (vault path, permissions): report it |
-| 5 | the mirror is locked, or git failed before any write | a message ending `try again` or `try again in a minute` (another writer holds the mirror lock): wait a minute, re-run once. A message ending `by hand`: do what it says; it names the lock directory. Any other git message (not a git dir, git missing, tag/commit failed): git or the config is broken; report, do not retry |
+| 4 | the write failed and was rolled back, the daily note is missing and so is the template, the heading block is missing, or a config or permissions problem | `originals were restored`: re-run once. `daily note missing` with `template is missing`: the vault has no daily-note template at `triage.daily_template`; create today's note by the vault's convention, then re-run (when the template exists the script creates the note itself). `no '<heading>' block`: add the heading, re-run. Anything else (vault path, permissions): report it |
+| 5 | the mirror is locked by another writer | a message ending `try again` or `try again in a minute`: wait a minute, re-run once. A message ending `by hand`: do what it says; it names the lock directory |
+| 6 | git failed on the mirror before any write (not a git dir, git missing, status/add/commit/tag failed) | git or the config is broken; report, do not retry |
+| 7 | a file changed, or appeared, between the plan and the write; nothing written | re-run once (`changed since the plan`, `appeared since the plan`) |
 | 9 | unexpected failure, or a rollback that could not complete | if the message names files that could not be restored, restore them from the `restore point` tag the run printed before anything else; otherwise paste the traceback |
 
 ## Rules
@@ -49,6 +51,6 @@ Changing a program's area without its leaves makes `lint` report every leaf as m
 - **Dry-run first, read the diff, then `--apply`.** The dry-run shows the two files that will change (the page, and today's daily note).
 - With a mirror configured, `--apply` first commits any uncommitted edits to those pages on the mirror and tags it `pre-<command>-<stamp>`; that tag is the undo.
 - `--reason` is the audit record: the user's own words or a one-line why, never empty.
-- `--by` is `user` when the user asked, the name of the job that proposed it (for example `weekly`), or `session:<name>` when a coding session proposes it and the user approves.
+- `--by` is `user` when the user asked, the name of the job that proposed it (`weekly`, `triage`), `user via weekly` for a decision the user typed into a weekly report, or `session:<name>` when a coding session proposes it and the user approves. Anything else is exit 2: the set is `vocab.bys` in the config plus the `session:` form.
 
 Full contract, including every exit code: the plugin README.

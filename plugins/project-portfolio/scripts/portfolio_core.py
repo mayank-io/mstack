@@ -13,8 +13,10 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterator
 
 DEFAULT_CONFIG = Path.home() / ".mstack" / "project-portfolio" / "config.toml"
 REQUIRED_KEYS = {
@@ -40,6 +42,24 @@ TRIAGE_DEFAULTS = {
     "daily_template": "Templates/Daily Note Template.md",
 }
 CAPTURE_TYPES = tuple(TRIAGE_DEFAULTS["type_aliases"])
+# [weekly] and the per-type vocabularies are optional (M3): these defaults apply when the section or a key is absent.
+WEEKLY_DEFAULTS = {
+    "dir": "Notes/Projects/Weekly",
+    "stale_task_days": 60,
+    "proposal_cap": 10,
+    "hygiene_cap": 10,
+    "excerpt_lines": 60,
+    "quiet_minutes": 30,
+}
+WEEKLY_INT_KEYS = ("stale_task_days", "proposal_cap", "hygiene_cap", "excerpt_lines", "quiet_minutes")
+NOTE_VOCAB_DEFAULTS = {
+    "task_statuses": ["inbox", "todo", "in-progress", "done", "dropped", "handed-off"],
+    "idea_statuses": ["inbox", "exploring", "promoted", "parked", "dropped"],
+    "lesson_statuses": ["inbox", "proposed", "approved", "promoted", "dropped"],
+    "bys": ["user", "weekly", "triage", "user via weekly"],
+}
+NOTE_TYPES = ("idea", "task", "lesson")
+PLAIN_WORD_RX = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _./-]*")
 TRIAGE_PATH_KEYS = ("tasks_dir", "ideas_dir", "lessons_dir", "biz_ideas_dir", "daily_template")
 RESERVED_ALIAS_WORDS = ("drop",)   # a correction's first word; an alias could never be typed
 UMASK = os.umask(0)
@@ -62,6 +82,58 @@ def escape_cell(s: str) -> str:
     return s.replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
+CONTROL_RX = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")   # C0, DEL, C1 (CSI \x9b included), line and paragraph separators
+INVISIBLE_EXTRA = {"\u034f", "\u115f", "\u1160", "\u3164", "\uffa0"}   # combining grapheme joiner and Hangul fillers: not Cf, still blank
+# A line's first non-space run that CommonMark or Obsidian reads as a block start: heading, quote, table, list, checkbox,
+# thematic break or setext underline (one or more = or -), fence, HTML, Obsidian comment, link reference or footnote
+# definition. The first character is written as an HTML entity.
+LEAD_BLOCK_RX = re.compile(r"^(#{1,6}(?=\s|$)|[>|]|[*+-](?=\s|$)|\d{1,9}[.)](?=\s|$)|[=-]+\s*$|(?:[-*_]\s*){3,}$|`{3,}|~{3,}|:?-+:?(?:\s*\|\s*:?-+:?)+\s*$)")
+ENTITY = {"#": "&#35;", ">": "&gt;", "|": "&#124;", "*": "&#42;", "+": "&#43;", "-": "&#45;", "_": "&#95;", "=": "&#61;",
+          "`": "&#96;", "~": "&#126;", ":": "&#58;"}
+HASHTAG_RX = re.compile(r"(^|(?<=\s))#(?=[\w/-]*[^\W\d])")   # Obsidian: a tag needs one non-digit anywhere, digits and _ may lead
+
+
+def _is_invisible(ch: str) -> bool:
+    return ch in INVISIBLE_EXTRA or unicodedata.category(ch) in ("Cf", "Co", "Cn")
+
+
+def escape_untrusted(s: str) -> str:
+    """Make one line of text quoted from a capture, a clip or a page inert inside a generated Markdown note.
+
+    Line breaks, control and invisible characters (every format, private-use and unassigned code point, so zero-width, bidi
+    and Unicode tag characters) go, so no normaliser can later undo the escaping; a leading block marker (heading, quote,
+    table, list, numbered list, thematic break or setext underline, fence, HTML tag, Obsidian ``%%`` comment, link reference
+    or footnote definition) has its first character written as an HTML entity so the text cannot start a block; every ``<``
+    (inline HTML can hide text), every ``$`` (``$$`` opens a math block that runs to the next ``$$``), every ``%`` (``%%`` hides a comment), every ``[`` (wikilinks, embeds, checkboxes, reference definitions), every ``^`` (block ids and inline footnotes) and a ``#tag`` anywhere are written as entities too,
+    so the text can neither link, embed, tick, hide a marker nor tag the generated note into a hub or base. Entities carry no backslash or pipe, so the result composes with ``escape_cell`` for a
+    table cell, and escaping twice changes nothing more. Structure, not escaping, keeps untrusted text out of the block the
+    decisions parser reads: it is never rendered below the marker.
+    """
+    s = "".join(ch for ch in CONTROL_RX.sub(" ", s) if not _is_invisible(ch)).strip()
+    # Whole characters, never pairs: a pair replace scans without overlap, so "%%%" and "[[[" would each leave a live marker.
+    for ch, ent in (("<", "&lt;"), ("$", "&#36;"), ("%", "&#37;"), ("[", "&#91;"), ("^", "&#94;")):
+        s = s.replace(ch, ent)
+    s = HASHTAG_RX.sub(r"\1&#35;", s)
+    m = LEAD_BLOCK_RX.match(s)
+    if m:
+        s = ENTITY[s[0]] + s[1:] if s[0] in ENTITY else s
+    s = re.sub(r"^(\d{1,9})([.)])(?=\s|$)", lambda m: m.group(1) + ("&#46;" if m.group(2) == "." else "&#41;"), s)
+    return s
+
+
+def norm_name(s: str) -> str:
+    """The comparison form of a page or alias name: NFC, case-folded, ``[[ ]]`` (with any ``|alias`` or ``#heading``), a path
+    prefix and a trailing ``.md`` removed, spaces collapsed."""
+    s = unicodedata.normalize("NFC", s).strip()
+    m = re.match(r"^\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]$", s)
+    if m:
+        s = m.group(1)
+    s = re.sub(r"\s+", " ", s.split("/")[-1].casefold()).strip()
+    if s.endswith(".md"):
+        s = s[:-3].rstrip()
+    return s
+
+
 # ---------------------------------------------------------------- config ----
 @dataclass
 class TriageConfig:
@@ -71,6 +143,16 @@ class TriageConfig:
     lessons_dir: str
     biz_ideas_dir: str
     daily_template: str
+
+
+@dataclass
+class WeeklyConfig:
+    weekly_dir: str
+    stale_task_days: int
+    proposal_cap: int
+    hygiene_cap: int
+    excerpt_lines: int
+    quiet_minutes: int
 
 
 @dataclass
@@ -89,6 +171,17 @@ class Config:
     history_heading: str
     inputs_heading: str
     triage: TriageConfig = field(default_factory=lambda: load_triage_section({}))
+    weekly: WeeklyConfig = field(default_factory=lambda: load_weekly_section({}))
+    task_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["task_statuses"]))
+    idea_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["idea_statuses"]))
+    lesson_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["lesson_statuses"]))
+    bys: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["bys"]))
+
+    def statuses_for(self, note_type: str) -> list[str]:
+        """The status vocabulary of an idea, task or lesson note."""
+        if note_type not in NOTE_TYPES:
+            raise PortfolioError(2, f"no status vocabulary for note type {note_type!r}; types are {', '.join(NOTE_TYPES)}")
+        return getattr(self, f"{note_type}_statuses")
 
     @property
     def projects(self) -> Path:
@@ -136,7 +229,53 @@ def load_triage_section(data: dict, areas: list[str] = ()) -> TriageConfig:
     return TriageConfig(aliases, dirs["tasks_dir"], dirs["ideas_dir"], dirs["lessons_dir"], dirs["biz_ideas_dir"], dirs["daily_template"])
 
 
+def load_weekly_section(data: dict) -> WeeklyConfig:
+    """The optional ``[weekly]`` table merged over WEEKLY_DEFAULTS: one relative dir and positive integers."""
+    if not isinstance(data, dict):
+        raise PortfolioError(2, "config [weekly] must be a table")
+    unknown = set(data) - set(WEEKLY_DEFAULTS)
+    if unknown:
+        raise PortfolioError(2, f"config [weekly] has unknown keys: {', '.join(sorted(unknown))}")
+    d = data.get("dir", WEEKLY_DEFAULTS["dir"])
+    parts = Path(d).parts if isinstance(d, str) else ()
+    if not isinstance(d, str) or not parts or Path(d).is_absolute() or ".." in parts:
+        raise PortfolioError(2, f"config weekly.dir must be a relative path inside the vault without '..', got {d!r}")
+    ints = {}
+    for key in WEEKLY_INT_KEYS:
+        val = data.get(key, WEEKLY_DEFAULTS[key])
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise PortfolioError(2, f"config weekly.{key} must be a positive integer, got {val!r}")
+        ints[key] = val
+    return WeeklyConfig(weekly_dir=d, **ints)
+
+
+VOCAB_KEYS = set(REQUIRED_KEYS["vocab"]) | set(NOTE_VOCAB_DEFAULTS)
+
+
+def load_note_vocab(voc: dict) -> dict[str, list[str]]:
+    """The optional per-type vocabularies in ``[vocab]`` merged over NOTE_VOCAB_DEFAULTS; an unknown key is a typo, not a default."""
+    unknown = set(voc) - VOCAB_KEYS
+    if unknown:
+        raise PortfolioError(2, f"config [vocab] has unknown keys: {', '.join(sorted(unknown))}")
+    out = {}
+    for key, default in NOTE_VOCAB_DEFAULTS.items():
+        val = voc.get(key, default)
+        if not isinstance(val, list) or not val or not all(isinstance(x, str) and PLAIN_WORD_RX.fullmatch(x) for x in val):
+            raise PortfolioError(2, f"vocab.{key} must be a non-empty list of plain words (letters, digits, space, _ . / -)")
+        if len(set(val)) != len(val):
+            raise PortfolioError(2, f"vocab.{key} lists a word twice")
+        out[key] = list(val)
+    for key, required in (("task_statuses", ("inbox", "todo", "dropped")), ("idea_statuses", ("inbox", "dropped")),
+                          ("lesson_statuses", ("inbox", "dropped")), ("bys", ("user",))):
+        missing = [w for w in required if w not in out[key]]
+        if missing:
+            raise PortfolioError(2, f"vocab.{key} must include {', '.join(repr(w) for w in missing)}")
+    return out
+
+
 def resolve_daily_note_path(cfg: Config, today: str) -> Path:
+    if parse_date(today) is None:
+        raise PortfolioError(2, f"today must be a real YYYY-MM-DD date, got {today!r}")
     return cfg.vault / cfg.daily_notes_dir / f"{today}.md"
 
 
@@ -189,9 +328,19 @@ def load_config(path: Path) -> Config:
     for name in TRIAGE_PATH_KEYS:
         if not (vault / getattr(triage, name)).resolve().is_relative_to(root):
             raise PortfolioError(2, f"config triage.{name} resolves outside the vault (symlink?): {getattr(triage, name)!r}")
+    weekly = load_weekly_section(data.get("weekly", {}))
+    wdir = (vault / weekly.weekly_dir).resolve()
+    if not wdir.is_relative_to(root):
+        raise PortfolioError(2, f"config weekly.dir resolves outside the vault (symlink?): {weekly.weekly_dir!r}")
+    for name in ("tasks_dir", "ideas_dir", "lessons_dir"):
+        other = (vault / getattr(triage, name)).resolve()
+        if wdir == other or wdir.is_relative_to(other) or other.is_relative_to(wdir):
+            raise PortfolioError(2, f"config weekly.dir {weekly.weekly_dir!r} overlaps triage.{name} {getattr(triage, name)!r}; the weekly files and the note dirs must be disjoint")
+    note_vocab = load_note_vocab(voc)
     return Config(vault, str(v["git_dir"]), v["projects_dir"], v["archived_dir"], v["daily_notes_dir"],
                   v["daily_notes_heading"], v["register_page"], p["project_prefix"], p["program_prefix"],
-                  list(voc["statuses"]), list(voc["areas"]), voc["history_heading"], voc["inputs_heading"], triage)
+                  list(voc["statuses"]), list(voc["areas"]), voc["history_heading"], voc["inputs_heading"], triage, weekly,
+                  note_vocab["task_statuses"], note_vocab["idea_statuses"], note_vocab["lesson_statuses"], note_vocab["bys"])
 
 
 # ------------------------------------------------------------------ text ----
@@ -217,6 +366,16 @@ def reject_control_chars(label: str, value: str) -> None:
 def format_yaml_scalar(value: str) -> str:
     """A double-quoted YAML string (JSON strings are valid YAML), so quotes, colons and 'yes' are safe."""
     return json.dumps(value, ensure_ascii=False)
+
+
+def parse_date(value: str | None) -> dt.date | None:
+    """A real ``YYYY-MM-DD`` date, else None."""
+    if not value or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return None
+    try:
+        return dt.date.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 FENCE_RX = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -519,6 +678,98 @@ def find_page(cfg: Config, name: str) -> Page:
     return page
 
 
+def note_dirs_for(cfg: Config, types: tuple[str, ...]) -> tuple[str, ...]:
+    bad = [t for t in types if t not in NOTE_TYPES]
+    if bad:
+        raise PortfolioError(2, f"unknown note type(s) {', '.join(bad)}; types are {', '.join(NOTE_TYPES)}")
+    by_type = {"task": cfg.triage.tasks_dir, "idea": cfg.triage.ideas_dir, "lesson": cfg.triage.lessons_dir}
+    return tuple(dict.fromkeys(by_type[t] for t in types))
+
+
+@dataclass
+class NoteEntry:
+    path: Path
+    note_dir: str           # the configured dir it was found under
+    stem_key: str
+    alias_keys: frozenset[str]
+    note_type: str | None   # the frontmatter type; None when the page has none
+    unreadable: bool = False   # the file could not be parsed; find_note reports that instead of guessing
+
+
+@dataclass
+class NoteIndex:
+    """Every ``.md`` under a set of vault dirs, read once, keyed by stem and aliases (``norm_name`` form).
+
+    Build it once per run and pass it to ``find_note``: a weekly run resolves many names, and each would otherwise parse
+    every note in the dirs. Files that resolve outside the vault are left out, so a planted symlink is never a hit.
+    """
+    dirs: tuple[str, ...]
+    entries: list[NoteEntry]
+
+    @classmethod
+    def build(cls, cfg: Config, dirs: tuple[str, ...]) -> NoteIndex:
+        root = cfg.vault.resolve()
+        for d in dirs:
+            parts = Path(d).parts
+            if not parts or Path(d).is_absolute() or ".." in parts:
+                raise PortfolioError(2, f"note dir must be a relative path inside the vault without '..', got {d!r}")
+        entries: list[NoteEntry] = []
+        seen: set[Path] = set()
+        for d in dirs:
+            base = cfg.vault / d
+            if not base.is_dir():
+                continue
+            try:
+                os.listdir(base)   # rglob swallows PermissionError and would read as "no such note"
+            except PermissionError as e:
+                raise PortfolioError(4, f"cannot read {base}: {e} (Full Disk Access?)")
+            for path in sorted(base.rglob("*.md")):
+                rp = path.resolve()
+                if rp in seen or not rp.is_relative_to(root):
+                    continue
+                seen.add(rp)
+                try:
+                    page = Page.read(path)
+                    entries.append(NoteEntry(path, d, norm_name(path.stem), frozenset(norm_name(a) for a in page.get_list("aliases")), page.get("type")))
+                except (PortfolioError, OSError):
+                    entries.append(NoteEntry(path, d, norm_name(path.stem), frozenset(), None, unreadable=True))
+        return cls(dirs, entries)
+
+
+def find_note(cfg: Config, name: str, types: tuple[str, ...], dirs: tuple[str, ...] | None = None,
+              index: NoteIndex | None = None) -> Page:
+    """Resolve an idea, task or lesson note by stem or alias (NFC, case-folded) under the configured dirs.
+
+    ``types`` restricts the frontmatter ``type``; ``dirs`` defaults to the triage dirs of those types. A stem match wins
+    over alias matches (Obsidian resolves by basename); among aliases, one hit of the right type is the page, several are
+    exit 2 with the names, so a decision never lands on a guessed note. An unreadable file that matches is exit 2 too.
+    """
+    key = norm_name(name)
+    if not key:
+        raise PortfolioError(2, "empty note name")
+    type_dirs = note_dirs_for(cfg, types)   # validates types even when dirs is given
+    dirs = dirs if dirs is not None else type_dirs
+    if index is None or not set(dirs) <= set(index.dirs):
+        index = NoteIndex.build(cfg, dirs)
+    entries = [e for e in index.entries if e.note_dir in dirs]
+    by_stem = [e for e in entries if e.stem_key == key]
+    by_alias = [e for e in entries if key in e.alias_keys and e.stem_key != key]
+    for e in by_stem + by_alias:
+        if e.unreadable:
+            raise PortfolioError(2, f"{e.path.name}: matches {name!r} but cannot be read; fix the note first")
+    typed_stem = [e for e in by_stem if e.note_type in types]
+    typed_alias = [e for e in by_alias if e.note_type in types]
+    hits = typed_stem or typed_alias
+    if not hits:
+        wrong = by_stem + by_alias
+        if wrong:
+            raise PortfolioError(2, f"{wrong[0].path.stem} is type {wrong[0].note_type!r}, not {' or '.join(types)}")
+        raise PortfolioError(2, f"no {' or '.join(types)} note named {name!r} under {', '.join(dirs)}")
+    if len(hits) > 1:
+        raise PortfolioError(2, f"{name!r} is ambiguous: " + ", ".join(sorted(str(h.path.relative_to(cfg.vault)) for h in hits)))
+    return Page.read(hits[0].path)
+
+
 # --------------------------------------------------------- history table ----
 HISTORY_HEADER = "| Date | From | To | Reason | By |"
 HISTORY_RULE = "|---|---|---|---|---|"
@@ -544,10 +795,11 @@ def insert_history_row(page: Page, heading: str, row: str) -> None:
         while at > page.fm_end + 1 and page.lines[at - 1].strip() == "":
             del page.lines[at - 1]
             at -= 1
-        block = ["", heading, "", HISTORY_HEADER, HISTORY_RULE, row]
-        if at < len(page.lines):
-            block.append("")
-        page.lines[at:at] = crlf(block)
+        # the trailing "" keeps a blank line before Notes, or the file's final newline when the table goes at the end
+        # (the trimming loop above has removed the empty element that stood for it)
+        block = crlf(["", heading, "", HISTORY_HEADER, HISTORY_RULE, row])
+        block.append(cr if at < len(page.lines) else "")   # a blank line before Notes carries the CR; the EOF element is bare
+        page.lines[at:at] = block
         return
     i = idx + 1
     while i < len(page.lines) and page.lines[i].strip() == "":
@@ -586,11 +838,11 @@ def split_row(line: str) -> list[str]:
     return cells
 
 
-def newest_history_row(page: Page, heading: str, field_name: str | None = None) -> dict[str, str] | None:
-    """The newest row (optionally the newest whose From or To names ``field_name``)."""
+def iter_history_rows(page: Page, heading: str) -> Iterator[dict[str, str]]:
+    """Every data row of the history table under ``heading``, newest first (file order), as date/from/to/reason/by."""
     idx = page.find_heading(heading)
     if idx is None:
-        return None
+        return
     level, fence = heading_level(heading), FenceTracker()
     for raw in page.lines[idx + 1:]:
         line = raw.rstrip("\r")
@@ -604,10 +856,42 @@ def newest_history_row(page: Page, heading: str, field_name: str | None = None) 
         cells = split_row(line)
         if len(cells) != 5 or cells[0] == "Date":
             continue
-        row: dict[str, str] = dict(zip(("date", "from", "to", "reason", "by"), cells))
+        yield dict(zip(("date", "from", "to", "reason", "by"), cells))
+
+
+def newest_history_row(page: Page, heading: str, field_name: str | None = None) -> dict[str, str] | None:
+    """The newest row (optionally the newest whose From or To names ``field_name``)."""
+    for row in iter_history_rows(page, heading):
         if field_name is None or row["to"].startswith(field_name + ":") or row["from"].startswith(field_name + ":"):
             return row
     return None
+
+
+DATED_LINE_RX = re.compile(r"^- (\d{4}-\d{2}-\d{2})(?![0-9A-Za-z_])\s*[·:,;—–-]?\s*(.*?)\s*$")
+
+
+def iter_dated_lines(page: Page, heading: str) -> Iterator[tuple[dt.date, str]]:
+    """Every ``- YYYY-MM-DD · text`` list item under ``heading`` (to the next heading of the same or a higher level), in file order.
+
+    The date must end at a word boundary (the rule ``compute_last_touched`` has always used); one optional separator
+    (``·``, ``:``, ``,``, ``;``, a dash) with any spacing follows; trailing spaces are dropped. A line in that position that is not shaped like that is skipped; a date
+    that is not a real date is skipped too.
+    """
+    idx = page.find_heading(heading)
+    if idx is None:
+        return
+    level, fence = heading_level(heading), FenceTracker()
+    for raw in page.lines[idx + 1:]:
+        line = raw.rstrip("\r")
+        if fence.feed(line):
+            continue
+        lvl = heading_level(line)
+        if lvl and lvl <= level:
+            break
+        m = DATED_LINE_RX.match(line)
+        d = parse_date(m.group(1)) if m else None
+        if d is not None:
+            yield d, m.group(2)
 
 
 def format_history_row(today: str, field_name: str, old: str, new: str, reason: str, by: str) -> str:
@@ -616,6 +900,50 @@ def format_history_row(today: str, field_name: str, old: str, new: str, reason: 
 
 
 # ------------------------------------------------------------ daily note ----
+@dataclass
+class DailyNote:
+    path: Path
+    before: str | None   # the file as it is on disk; None when it does not exist yet (the Change's before: must not exist)
+    text: str            # the text to insert into: the file, or the template with the date filled in
+
+
+def has_heading_outside_fences(text: str, heading: str) -> bool:
+    """True when ``heading`` is a line of the body (not the frontmatter, not inside a code fence)."""
+    lines = text.split("\n")
+    start = 0
+    if lines and lines[0].rstrip(" \t\r") == "---":
+        start = next((i + 1 for i in range(1, len(lines)) if lines[i].rstrip(" \t\r") in ("---", "...")), 0)
+    fence = FenceTracker()
+    for ln in lines[start:]:
+        ln = ln.rstrip("\r")
+        if not fence.feed(ln) and ln == heading:
+            return True
+    return False
+
+
+def ensure_daily_note(cfg: Config, today: str) -> DailyNote:
+    """The day's daily note as a write base: the file when it exists, else the template with ``{{date}}`` filled in.
+
+    Never a made-up note: a missing template is exit 4, because a skeleton would silently replace the day's sections.
+    The configured heading is appended (in the template's own line ending) when the template lacks it outside fences and
+    frontmatter, so a line can always be inserted. Only ``{{date}}`` is filled; other template variables stay as written.
+    """
+    path = resolve_daily_note_path(cfg, today)
+    if path.is_file():
+        before = read_exact(path)
+        return DailyNote(path, before, before)
+    if path.exists() or path.is_symlink():
+        raise PortfolioError(4, f"daily note path is not a regular file: {path}")
+    template = cfg.vault / cfg.triage.daily_template
+    if not template.is_file():
+        raise PortfolioError(4, f"daily note missing: {path}; and the template is missing too: {template} (triage.daily_template)")
+    text = read_exact(template).lstrip(BOM).replace("{{date}}", today)
+    if not has_heading_outside_fences(text, cfg.daily_notes_heading):
+        eol = detect_eol(text)
+        text = text.rstrip("\r\n") + f"{eol}{eol}{cfg.daily_notes_heading}{eol}"
+    return DailyNote(path, None, text)
+
+
 def insert_daily_line(text: str, heading: str, line: str) -> str:
     """Insert ``line`` after the last list item (and its continuation lines) of the heading's block.
 
@@ -629,8 +957,8 @@ def insert_daily_line(text: str, heading: str, line: str) -> str:
     cr = "\r" if detect_eol(text) == "\r\n" else ""
     lines = text.split("\n")
     body_start = 0
-    if lines and lines[0].rstrip(" \t\r") == "---":   # skip a frontmatter block
-        body_start = next((i + 1 for i in range(1, len(lines)) if lines[i].rstrip(" \t\r") == "---"), 0)
+    if lines and lines[0].rstrip(" \t\r") == "---":   # skip a frontmatter block (closed by --- or ...)
+        body_start = next((i + 1 for i in range(1, len(lines)) if lines[i].rstrip(" \t\r") in ("---", "...")), 0)
     fenced = []
     fence = FenceTracker()
     for i, ln in enumerate(lines):
@@ -783,9 +1111,9 @@ def run_git(git_dir: Path, work_tree: Path, *args: str) -> subprocess.CompletedP
     try:
         return subprocess.run(["git", *args], env=env, cwd=str(work_tree), capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
-        raise PortfolioError(5, f"git {args[0] if args else ''} did not finish in 120 s")
+        raise PortfolioError(6, f"git {args[0] if args else ''} did not finish in 120 s")
     except FileNotFoundError:
-        raise PortfolioError(5, "git is not installed or not on PATH, and vault.git_dir is set")
+        raise PortfolioError(6, "git is not installed or not on PATH, and vault.git_dir is set")
 
 
 def tag_mirror(cfg: Config, command: str, touched: list[Path]) -> str:
@@ -795,18 +1123,18 @@ def tag_mirror(cfg: Config, command: str, touched: list[Path]) -> str:
     if rel:
         r = run_git(git_dir, cfg.vault, "status", "--porcelain", "-uall", "--", *rel)
         if r.returncode != 0:
-            raise PortfolioError(5, f"git status failed: {r.stderr.strip()}")
+            raise PortfolioError(6, f"git status failed: {r.stderr.strip()}")
         if r.stdout.strip():
             r = run_git(git_dir, cfg.vault, "add", "--", *rel)
             if r.returncode != 0:
-                raise PortfolioError(5, f"git add failed: {r.stderr.strip()}")
+                raise PortfolioError(6, f"git add failed: {r.stderr.strip()}")
             staged = run_git(git_dir, cfg.vault, "diff", "--cached", "--quiet", "--", *rel).returncode
             if staged == 0:
                 return _tag_head(cfg, git_dir, command)   # staged then reverted: nothing new to snapshot
             r = run_git(git_dir, cfg.vault, "-c", "user.name=project-portfolio", "-c", "user.email=project-portfolio@localhost",
                         "commit", "-q", "-m", f"portfolio: snapshot before {command}", "--", *rel)
             if r.returncode != 0:
-                raise PortfolioError(5, f"git commit of the current pages failed: {r.stderr.strip()}")
+                raise PortfolioError(6, f"git commit of the current pages failed: {r.stderr.strip()}")
     return _tag_head(cfg, git_dir, command)
 
 
@@ -818,8 +1146,8 @@ def _tag_head(cfg: Config, git_dir: Path, command: str) -> str:
         if r.returncode == 0:
             return tag
         if "already exists" not in r.stderr:
-            raise PortfolioError(5, f"git tag {tag} failed: {r.stderr.strip()}")
-    raise PortfolioError(5, "could not find a free tag name")
+            raise PortfolioError(6, f"git tag {tag} failed: {r.stderr.strip()}")
+    raise PortfolioError(6, "could not find a free tag name")
 
 
 def validate_git_dir(cfg: Config) -> Path | None:
@@ -827,7 +1155,7 @@ def validate_git_dir(cfg: Config) -> Path | None:
         return None
     git_dir = Path(cfg.git_dir).expanduser()
     if not (git_dir / "HEAD").is_file():
-        raise PortfolioError(5, f"vault.git_dir is not a git dir: {git_dir}")
+        raise PortfolioError(6, f"vault.git_dir is not a git dir: {git_dir}")
     return git_dir
 
 
@@ -836,12 +1164,12 @@ def validate_git_dir(cfg: Config) -> Path | None:
 @dataclass
 class Change:
     path: Path
-    before: str
+    before: str | None   # the file as read; None means the file must not exist when written (a creation)
     after: str
     new_path: Path | None = None   # for moves
 
     def diff(self) -> str:
-        a = self.before.splitlines(keepends=True)
+        a = (self.before or "").splitlines(keepends=True)
         b = self.after.splitlines(keepends=True)
         return "".join(difflib.unified_diff(a, b, fromfile=str(self.path), tofile=str(self.new_path or self.path)))
 
@@ -849,22 +1177,29 @@ class Change:
 
 def verify_unchanged(changes: list[Change]) -> None:
     for c in changes:
+        if c.before is None:
+            if c.path.exists() or c.path.is_symlink():
+                raise PortfolioError(7, f"{c.path.name} appeared since the plan was made; nothing written, re-run")
+            continue
         current = read_exact(c.path) if c.path.exists() else ""
         if current != c.before:
-            raise PortfolioError(4, f"{c.path.name} changed since the plan was made; nothing written, re-run")
+            raise PortfolioError(7, f"{c.path.name} changed since the plan was made; nothing written, re-run")
         if c.new_path is not None and (c.new_path.exists() or c.new_path.is_symlink()):
-            raise PortfolioError(4, f"{c.new_path} appeared since the plan was made; nothing written")
+            raise PortfolioError(7, f"{c.new_path} appeared since the plan was made; nothing written")
 
 
 def write_changes(changes: list[Change]) -> None:
     """Re-check every source file, stage all temp files, then replace them; on failure put everything back."""
+    for c in changes:
+        if c.before == "" and not c.path.exists() and not c.path.is_symlink():
+            c.before = None   # the pre-M3 spelling of "did not exist" (triage.py still writes it): creation, exclusive
     verify_unchanged(changes)
     staged: list[tuple[Path, Path]] = []
     try:
         for c in changes:
             target = c.new_path or c.path
             target.parent.mkdir(parents=True, exist_ok=True)
-            staged.append((stage_text(target, c.after, c.path if c.path.exists() else None), target))
+            staged.append((stage_text(target, c.after, c.path if c.before is not None and c.path.exists() else None), target))
     except BaseException as e:
         _unlink_all(t for t, _ in staged)
         if isinstance(e, OSError):
@@ -873,7 +1208,7 @@ def write_changes(changes: list[Change]) -> None:
     done: list[Change] = []
     try:
         for c, (tmp, target) in zip(changes, staged):
-            if c.new_path is not None:
+            if c.new_path is not None or c.before is None:
                 os.link(tmp, target)   # exclusive: fails with EEXIST instead of clobbering a file that appeared meanwhile
                 done.append(c)         # before the unlink, so an interrupt here still rolls the link back
                 tmp.unlink()
@@ -888,6 +1223,8 @@ def write_changes(changes: list[Change]) -> None:
         failed = _restore(done)
         if failed:
             raise PortfolioError(9, f"write failed ({e}) and these could not be restored: {', '.join(failed)}; restore them from the mirror tag")
+        if isinstance(e, FileExistsError):
+            raise PortfolioError(7, f"{Path(e.filename or '?').name} appeared since the plan was made; the originals were restored, re-run")
         if isinstance(e, OSError):
             raise PortfolioError(4, f"write failed and the originals were restored: {e}")
         raise
@@ -933,7 +1270,7 @@ def _restore(done: list[Change]) -> list[str]:
     for c in done:
         tmp = None
         try:
-            if c.before == "":
+            if c.before is None:   # write_changes turned a missing file's "" into None, so "" here is a real empty file
                 if c.path.exists():
                     c.path.unlink()   # the file did not exist before
             else:

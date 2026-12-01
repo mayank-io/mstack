@@ -40,7 +40,7 @@ Do not fix anything from this skill; it reports. The user picks what to fix, and
 | 1 | at least one ERROR | the report above |
 | 2 | bad config or arguments, or the projects dir does not exist | quote the message |
 | 4 | `vault.path` is not a directory, or the projects dir cannot be listed (`cannot read`, Full Disk Access) | report it; a config or permissions problem |
-| 5 | `vault.git_dir` is set but is not a git dir, or git is missing | report it; fix the config or unset `git_dir` |
+| 6 | `vault.git_dir` is set but is not a git dir, or git is missing | report it; fix the config or unset `git_dir` |
 | 9 | unexpected failure | paste the traceback |
 
 Full contract: the plugin README.
