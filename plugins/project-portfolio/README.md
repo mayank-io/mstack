@@ -3,7 +3,7 @@
 Scripted state transitions for a project portfolio kept as Markdown pages in a notes vault. Every change of `status`, `milestone`, `program` or `area` on a project page goes through one script, so each change leaves three records that `lint` can check against each other:
 
 1. the frontmatter key on the page;
-2. a row in the page's `## Status history` table (`| Date | From | To | Reason | By |`, newest first);
+2. a row in the page's `## Status history` table (`| Date | From | To | Reason | By |`, newest first; a page without the table gets it just before its `## Notes` heading, or at the end);
 3. one line in the day's daily note, under its `## Notes` block.
 
 Dry-run is the default. A command prints the unified diff of every file it would change and writes nothing; `--apply` re-checks that no file changed since the diff was made, tags the vault's git mirror `pre-<command>-<UTC stamp>` (when a mirror is configured), then writes all files or none. The daily line names the tag.

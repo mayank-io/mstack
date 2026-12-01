@@ -148,8 +148,8 @@ def test_02_apply_writes_page_daily_line_and_tag(tmp_path, capsys):
     assert "\nstatus: paused\n" in text and f"\nstatus_since: {TODAY}\n" in text
     assert "## Status history" in text
     assert f"| {TODAY} | status: active | status: paused | pausing for M2 | user |" in text
-    # body untouched, including the prose "status: active"
-    assert text.split("## Overview", 1)[1] == PAGE.split("## Overview", 1)[1]
+    # body untouched, including the prose "status: active"; the new table is appended after it
+    assert text.split("## Overview", 1)[1].split("\n## Status history", 1)[0] == PAGE.split("## Overview", 1)[1]
     d = daily_text(vault)
     assert "- project-portfolio | [[Project - Example]] | status: active → paused | pausing for M2 | user" in d
     assert d.index("project-portfolio") < d.index("## Predictions for Today")
@@ -236,14 +236,12 @@ def test_09_archive_moves_page(tmp_path, capsys):
     assert "Archived/Project - Example.md" in out  # the diff names the new path
 
 
-def test_10_history_table_created_after_title(tmp_path, capsys):
+def test_10_history_table_created_at_the_end_when_no_notes_heading(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     run(cfg, "set-status", "Example", "icebox", "--reason", "r", "--apply", capsys=capsys)
     text = page_text(vault)
-    title = text.index("# Example")
     hist = text.index("## Status history")
-    overview = text.index("## Overview")
-    assert title < hist < overview
+    assert text.index("## Overview") < hist and "\n## " not in text[hist + 3:]
     assert "| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| 2026-12-01 |" in text
 
 
@@ -607,7 +605,7 @@ def test_history_block_is_not_inserted_inside_a_code_fence(tmp_path):
     page = pc.Page.read(p)
     pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
     text = page.render()
-    assert text.index("## Status history") < text.index("```bash")
+    assert text.index("## Status history") > text.index("```bash") and text.endswith("| d | f | t | r | b |")
 
 
 def test_interrupt_between_writes_rolls_back(tmp_path, capsys, monkeypatch):
@@ -1147,7 +1145,7 @@ def test_fence_tracker_in_find_heading(tmp_path, body, fenced_heading):
     if fenced_heading:
         assert pc.newest_history_row(page, "## Status history") is None
         pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
-        assert page.render().count("## Status history") == 2 and page.render().index("## Status history") < page.render().index(body.split("\n")[0])
+        assert page.render().count("## Status history") == 2 and page.render().rindex("## Status history") > page.render().index(body.split("\n")[0])
 
 
 def test_daily_line_bom_fence_and_frontmatter():
@@ -1599,3 +1597,15 @@ def test_today_rejects_iso_week_dates(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--today", "2026-W01-1", capsys=capsys)
     assert rc == 2 and "YYYY-MM-DD" in err
+
+
+def test_new_history_table_goes_before_notes_or_at_the_end(tmp_path):
+    p = tmp_path / "x.md"
+    p.write_text("---\ntype: project\n---\n\n# T\n\n## Overview\n\nbody\n\n## Notes\n\nn\n")
+    page = pc.Page.read(p)
+    pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
+    assert page.render() == "---\ntype: project\n---\n\n# T\n\n## Overview\n\nbody\n\n## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | f | t | r | b |\n\n## Notes\n\nn\n"
+    p.write_text("---\ntype: project\n---\n\n# T\n\n## Overview\n\nbody\n")
+    page = pc.Page.read(p)
+    pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
+    assert page.render().endswith("body\n\n## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | f | t | r | b |")

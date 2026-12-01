@@ -464,16 +464,14 @@ def insert_history_row(page: Page, heading: str, row: str) -> None:
 
     idx = page.find_heading(heading)
     if idx is None:
-        # after the title when the first non-blank body line is one, else right after the frontmatter
-        at = page.fm_end + 1
-        for i in range(page.fm_end + 1, len(page.lines)):
-            if page.lines[i].strip() == "":
-                continue
-            if page.lines[i].startswith("# "):
-                at = i + 1
-            break
+        # before a "Notes" heading of the same level when the page has one (the templates end with it), else at the end
+        notes = "#" * heading_level(heading) + " Notes"
+        at = next((i for i in range(page.fm_end + 1, len(page.lines)) if page.lines[i].rstrip("\r").rstrip() == notes), len(page.lines))
+        while at > page.fm_end + 1 and page.lines[at - 1].strip() == "":
+            del page.lines[at - 1]
+            at -= 1
         block = ["", heading, "", HISTORY_HEADER, HISTORY_RULE, row]
-        if at < len(page.lines) and page.lines[at].strip() != "":
+        if at < len(page.lines):
             block.append("")
         page.lines[at:at] = crlf(block)
         return
