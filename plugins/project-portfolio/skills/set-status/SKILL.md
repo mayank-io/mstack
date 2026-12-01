@@ -12,14 +12,16 @@ Every vault-specific value comes from `~/.mstack/project-portfolio/config.toml`.
 
 ## Input
 
-`$ARGUMENTS`: the page (basename, with or without the `Project - ` prefix), the new status, the reason. Example: `"Example App" icebox because the work moved to another repo`. If the status is `archived`, use `project-portfolio:archive`; the script refuses it here because archiving also moves the page.
+`$ARGUMENTS`: the page (basename, with or without the `Project - ` prefix), the new status, the reason, and for `paused` or `icebox` the revive condition. Example: `"Example App" icebox because the work moved to another repo, revive when the client signs`. If the status is `archived`, use `project-portfolio:archive`; the script refuses it here because archiving also moves the page.
+
+**`paused` and `icebox` take `--revive-when "<date or condition>"`**, written to the page's `revive_when` key and shown in the register; `lint` warns when it is missing, and the weekly report proposes reviving a page whose dated condition has passed. The same flag on a page already paused or iceboxed replaces the condition and records the change as its own history row. On any other status it is refused (exit 2). `active` and `completed` clear the key.
 
 ## Steps
 
 1. Dry-run and show the user the diff:
 
    ```bash
-   python3 "${CLAUDE_PLUGIN_ROOT:?CLAUDE_PLUGIN_ROOT unset}/scripts/portfolio.py" set-status "<page>" "<status>" --reason "<reason>"
+   python3 "${CLAUDE_PLUGIN_ROOT:?CLAUDE_PLUGIN_ROOT unset}/scripts/portfolio.py" set-status "<page>" "<status>" --reason "<reason>" [--revive-when "<date or condition>"]
    ```
 
 2. If the diff is what the user meant, apply:

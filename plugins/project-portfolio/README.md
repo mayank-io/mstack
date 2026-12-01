@@ -19,6 +19,9 @@ Dry-run is the default. A command prints the unified diff of every file it would
 | `archive` | `status: archived` and move the page to the archived folder |
 | `lint` | check every project and program page: schema, history agreement, program rules, repo contract, mirror hygiene; writes nothing |
 | `register` | generate the register page (`vault.register_page`) from frontmatter, each repo's `PROJECT.md` and git |
+| `set-note-status` | change the status of a task, idea or lesson note, move it under another page, or record a `kept` row (see Note status) |
+| `weekly` | render the week's portfolio report (see Weekly report) |
+| `decisions` | apply the decisions typed under a weekly report or mailed back as replies (see Decisions) |
 
 ```
 python3 scripts/portfolio.py set-status "Example" paused --reason "waiting on the client"
@@ -46,6 +49,7 @@ The script is generic. Everything about your vault comes from this file; a missi
 ## Rules the script enforces
 
 - Program pages (`type: program`) carry no `status` or `milestone`; the command refuses.
+- `paused` and `icebox` take `--revive-when "<date or condition>"`, written to `revive_when`; `lint` warns when a paused or icebox page lacks it. The same flag on an already paused or iceboxed page replaces the condition with its own history row; on any other status it is refused, and `active` and `completed` clear the key.
 - A value equal to the current one is exit 3 and writes nothing, unless the history table disagrees (no row for that field, or its newest row names another value): then the row is recorded with the reason suffixed `(recorded; value unchanged)`, `status_since` is filled if missing, and the key is left as it is. This is how pages that predate the script get their first row.
 - Frontmatter edits are line-surgical: only the owned key's value changes; a trailing `# comment` on the line, the rest of the file, a BOM and CRLF line endings are kept. Keys with list or block values, or that appear twice, are refused rather than corrupted.
 - Only pages with `type: project` or `type: program` are touched; a task or doc note with the same basename is refused.
@@ -88,6 +92,44 @@ Routing: a `todo` with no program or project is held; every other type files wit
 
 Optional `[triage]` keys (defaults shown in `config-defaults/config.toml`): `type_aliases` (extra words per type, added to the defaults; a word belongs to one type and may not be an area name or `drop`), `tasks_dir`, `ideas_dir`, `lessons_dir`, `biz_ideas_dir`, `daily_template`. The table is validated with the rest of the config, so a bad key stops every command.
 
+## Note status: `set-note-status`
+
+`set-note-status <note> [<status>] --reason R [--by B] [--revive-when T] [--project "[[Project - X]]"] [--promote-to T] [--promoted-to L] [--keep] [--apply]` is the `set-status` of task, idea and lesson notes (`type: task | idea | lesson`, found by basename or `aliases`). The status is validated against `vocab.task_statuses`, `vocab.idea_statuses` or `vocab.lesson_statuses` (defaults in `config-defaults/config.toml`), and is optional when `--project` alone changes (a move) or `--keep` is given (a `kept` row, once a day). `--revive-when` is an idea field (refused elsewhere) and is cleared when the idea leaves `parked`; `--promote-to` is a lesson field; `--promoted-to` an idea or lesson field. A target page for `--project` that is archived or completed is refused. The note gets a `## Status history` row (the table is created before `## Notes`, or at the end, when the note has none) and the day gets a daily line, like every other transition.
+
+## Weekly report: `weekly`
+
+`weekly [--now T] [--week YYYY-Www] [--apply] [--force] [--no-model | --model-pack F] [--queue-pack F] [--pack-out F] [--from-pack F] [--fill-slots] [--headline-out F] [--json]` renders `Weekly YYYY-Www.md` (`type: weekly-report`) in `[weekly].dir` for the ISO week that is due. Without `--apply` the report goes to stdout; with it the file, the daily line and the register are written, exit 3 when the week's file already exists, `--force` re-renders from today's data and keeps `## 10. Decisions and overrides` byte for byte.
+
+Sections 1 to 9 and 11 are collected from the pages: active projects per area with their last change, what moved (history rows, commits across `repos:`, Inputs lines), blocked and waiting (`**Waiting on you:**`), ideas and lessons in inbox, next week's planned steps, the unrouted captures and program inbox (from the `--queue-pack` the agent writes), hygiene (what could not be read, capped by `hygiene_cap`), icebox and completed. Section 10 holds, in order: `> Applied since last report`, the `Proposed` checkbox list (`- [ ] n · <line>`, capped by `proposal_cap`: stale tasks past `stale_task_days`, inbox ideas, inbox lessons, revive conditions that passed, the open tasks of icebox and archived projects), a marker comment `<!-- decisions YYYY-Www <hex> -->`, and `Your lines`. Everything below the marker belongs to the user and is never rewritten.
+
+The agent's pipeline is frozen packs: `--pack-out` writes the collected data as JSON; `--from-pack` renders from it (the proposals are rebuilt from the pack's data and a pack whose proposal lines differ is refused, exit 2); `--model-pack` carries up to four model-written fragments (`headline`, `project_detail`, `ideas_proposed`, `next_week`, each ≤ 4000 characters) that fill `<!-- slot: name -->` blocks, with `--fill-slots` replacing the slots of an existing file in place. A fragment is refused as a whole (exit 8, nothing written) on an ATX heading, a setext underline, an HTML comment or tag, an Obsidian comment, a math block, a reference definition, a checkbox-shaped line, a link or image with a URL, an autolink or bare URL, an embed, an unbalanced fence, a carriage return, NUL, or a line the decisions grammar recognises; after filling, the set of `## n.` headings must be unchanged with `## 10.` last. `--headline-out` writes the mail body (headline, the proposals as numbered text, open items); `--json` prints `{week, path, narrated, proposals, hygiene, stale_tasks, batch_tasks}`.
+
+The ledger `.decisions-ledger.json` in the weekly folder records, per week, the proposal lines as numbered (so a reply to the mail resolves `ok 3` to the line the user saw) and the frozen task paths behind each `tasks` proposal; `suppressed.json` beside it lists pages the user excluded with `candidate [[X]] no`.
+
+## Decisions: `decisions`
+
+`decisions [--now T] [--apply] [--replies F] [--mark --keys F] [--json]` reads every `- ` line at column 0 below the marker of the newest eight weekly files that have been quiet for `[weekly].quiet_minutes`, plus the replies in `--replies` (`[{id, body, outbox_id, week}]`; `week` null makes `ok n` and `n <verb>` lines in that reply `not understood`, other lines still apply). Each line is one decision in this grammar (wikilinks are the safe form; a bare name must resolve to exactly one page or alias, and an ambiguous one is reported, not guessed):
+
+| Line | Transition |
+|---|---|
+| `ok 1,3`, `ok all`; a ticked `- [x] n · …` whose text matches the recorded proposal | the proposals as written |
+| `2 drop: reason`, `2 keep`, `2 park until <date or condition>`, `2 paused until …: reason` | proposal 2 with another action |
+| `status [[Project - X]] <status>[ until <date or condition>][: reason]` | `set-status`; `until` required for paused and icebox, refused otherwise |
+| `milestone [[Project - X]]: text` | `set-milestone` |
+| `archive [[Project - X]]: reason` | `archive` |
+| `plan [[Project - X]]: text` | a `- [ ] YYYY-MM-DD (weekly): text` step appended to the list under the page's Current State and Next Steps, with its `**Last updated:**` bumped |
+| `idea [[X]] keep` / `park until …[: reason]` / `drop: reason` / `promote: [[Project - Y]][ milestone text]` | `set-note-status` |
+| `task [[X]] done` / `todo` / `keep` / `drop: reason` | `set-note-status` |
+| `tasks [[Project - X]] keep` or `drop: reason` | each frozen task path of that proposal (missing, moved out of the tasks folder, already done or dropped, and refused ones are counted, not errors) |
+| `lesson [[X]] promote to project\|repo-agents\|vault-agents\|memory` / `drop: reason` | `set-note-status` |
+| `move [[X]] to [[Project - Y]]` | `set-note-status --project` |
+| `route <item> to <scope>` | reported in `--json` as `routes: [{item, scope, key, source}]` for the agent to post; `--mark --keys [{key, result}]` then writes the outcome (`routed`, or `not applied: <status>`) to the ledger and the marker to the line once the file is quiet |
+| `candidate [[X]] no` | adds the page to `suppressed.json` |
+
+Every decision has a key: the week, the normalised line (NFC, invisible and control characters removed, smart quotes and dashes folded) and its occurrence number in the file, or the reply id and line number; proposals share one key between a ticked box and `ok n`. The ledger maps keys to outcomes and is written last in every change set, after the pages, the daily note and the marked report. A key that is `applied`, `already so`, `duplicate` or `not applied` is never read again; `not understood` is re-parsed on every run so the user can fix the line in place. Each applied or refused line gets one outcome suffix (`· applied YYYY-MM-DD`, `· already so`, `· duplicate`, `· not understood: <why>`, `· not applied: <why>`), written once per line even when the line held several decisions. Free text in a decision (reason, plan step, milestone, condition) is neutralised before it lands on a page: comments, embeds, tags and HTML are escaped, wikilinks kept, length bounded.
+
+Writes go through the same lock, tag (`weekly-decisions-<weeks>`, or `-replies`) and all-or-none writer as the transitions; a run whose only decisions are routes still waiting for `--mark` takes no lock and makes no tag. The day's daily note gets one `- weekly | decisions | n applied, m not understood | [[Weekly YYYY-Www]]` line, replaced in place as the counts grow; replies are journalled in the ledger under their mail id, so a reply is read once. A crash between any two writes leaves a re-run that applies each decision exactly once (tested by killing after each write of a twelve-write fixture). Exit 0 when anything was applied, refused, routed or skipped; 3 when there was nothing to read; `--json` makes the report the only stdout and sends the diffs to stderr.
+
 ## Repo contract: `PROJECT.md`
 
 ```markdown
@@ -113,7 +155,7 @@ beads: my-repo   # optional
 | 5 | mirror locked by another writer; nothing written |
 | 6 | git failed on the mirror before any write |
 | 7 | a file changed, or appeared, between the plan and the write; nothing written, re-run |
-| 8 | a generated input was refused (the weekly model pack or heading check; from M3) |
+| 8 | a generated input was refused: the weekly model pack, the heading check after a slot fill, or a report whose §10 cannot be verified against the ledger |
 | 9 | unexpected failure |
 
 ## Layout
@@ -124,6 +166,8 @@ beads: my-repo   # optional
 | `scripts/portfolio_transitions.py` | the page transitions (`set-*`, `archive`) as a typed API: `transition` plans onto a `WorkingSet` (several compose on one page or one daily note), `run_plan` locks, tags and writes |
 | `scripts/portfolio_core.py` | config, frontmatter pages, history table, daily note, mirror lock, git, the all-or-none writer |
 | `scripts/portfolio_report.py` | the page inventory, `lint` and `register` |
+| `scripts/portfolio_weekly.py` | the weekly collectors, the renderer, the model-pack and slot checks, the ledger file format |
+| `scripts/portfolio_decisions.py` | the decisions grammar, the file and reply scanners, the ledger-keyed application |
 | `scripts/triage.py` | capture grammar, resolver, router and the `capture` daily line (see Triage) |
 
 The modules import each other by name; `portfolio.py` puts its own directory on `sys.path`, so it also runs under `python3 -I`. A job that wants the reports without the CLI adds `scripts/` to `sys.path`, imports `portfolio_report`, and passes the `Change` that `plan_register` returns to `portfolio_core.write_changes` to write it.
