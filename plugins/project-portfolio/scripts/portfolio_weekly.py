@@ -24,7 +24,7 @@ from typing import Callable
 import unicodedata
 
 from portfolio_core import (
-    CONTROL_RX, DATED_LINE_RX, Change, Config, FenceTracker, MirrorLock, NoFrontmatter, Page, PortfolioError, _is_invisible, ensure_daily_note, escape_cell,
+    CONTROL_RX, CURRENT_STATE_HEADING, DATED_LINE_RX, Change, Config, FenceTracker, MirrorLock, NoFrontmatter, Page, PortfolioError, _is_invisible, ensure_daily_note, escape_cell,
     escape_untrusted, heading_level, insert_daily_line, iter_dated_lines, iter_history_rows, parse_date, parse_link_target,
     read_exact, resolve_daily_note_path, run_git, scrubbed_git_env, tag_mirror, verify_unchanged, write_changes,
 )
@@ -358,7 +358,6 @@ def section_lines(page: Page, heading: str) -> list[str]:
     return out
 
 
-CURRENT_STATE_HEADING = "## Current State & Next Steps"
 NEXT_STEP_RX = re.compile(r"^\s*- \[ \] (.+?)\s*$")
 WAITING_RX = re.compile(r"^\*\*Waiting on you:\*\*\s*(.*?)\s*$")
 
@@ -738,6 +737,8 @@ def collect(cfg: Config, week: Week, queue_pack: dict | None, today: str, git_di
     collect_lint(cfg, git_dir, data)
     collect_icebox(cfg, pages, week, data)
     collect_waiting(cfg, pages, data)
+    collect_decisions(cfg, week, data)
+    drop_suppressed(cfg, today, data)
     data.queue = queue_pack
     if queue_pack is None:
         data.hygiene.append("queue not read")
@@ -747,8 +748,74 @@ def collect(cfg: Config, week: Week, queue_pack: dict | None, today: str, git_di
     return data
 
 
+def collect_decisions(cfg: Config, week: Week, data: WeeklyData) -> None:
+    """s12: what the decisions runs applied since the week began, and what they could not read (the headline's counts)."""
+    ledger, _ = load_ledger(cfg)
+    since = week.monday - dt.timedelta(days=1)   # the previous report's Sunday: a decision typed after it is news
+    prev = resolve_weekly_file(cfg, week_of(week.monday - dt.timedelta(days=1)))
+    if prev.is_file():
+        try:
+            head = re.split(r"\r?\n---\r?\n", read_exact(prev), maxsplit=1)[0]
+        except PortfolioError as e:
+            data.hygiene.append(f"{prev.name}: cannot be read ({e}); decisions counted from the week's Monday")
+            head = ""
+        m = re.search(r"^generated:\s*(\d{4}-\d{2}-\d{2})\s*\r?$", head, re.M)
+        generated = parse_date(m.group(1)) if m else None
+        if generated is not None:
+            since = generated
+    for key, entry in sorted(ledger.get("keys", {}).items(), key=lambda kv: (str(kv[1].get("applied_on", "")), kv[0])):
+        if not isinstance(entry, dict):
+            continue
+        when = parse_date(str(entry.get("applied_on", "")))
+        if when is None or when < since:
+            continue
+        line, result = str(entry.get("line", "")), str(entry.get("result", ""))
+        if result == "applied" and line:
+            data.applied_since_last.append(f"{line} ({when.isoformat()})")
+        elif result == "not understood":
+            data.decisions_pending.append({"kind": "unknown", "line": line, "message": str(entry.get("detail", "")), "when": when.isoformat()})
+
+
+SUPPRESSED_FILE = "suppressed.json"
+
+
+def load_suppressed(cfg: Config, text: str | None = None) -> dict[str, str]:
+    """``suppressed.json``: page name → the date a ``candidate [[X]] no`` holds until. Exit 4 when the file is not that shape."""
+    path = cfg.vault / cfg.weekly.weekly_dir / SUPPRESSED_FILE
+    if text is None:
+        if not path.is_file():
+            return {}
+        try:
+            text = read_exact(path)
+        except PortfolioError as e:
+            raise PortfolioError(4, f"{path.name} cannot be read ({e}); fix it by hand")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise PortfolioError(4, f"{path.name} is not valid JSON ({e}); fix it by hand")
+    if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+        raise PortfolioError(4, f"{path.name} must map page names to dates")
+    return data
+
+
+def is_suppressed(suppressed: dict[str, str], page: str, today: str) -> bool:
+    until, t = parse_date(suppressed.get(page)), parse_date(today)
+    return until is not None and t is not None and until >= t
+
+
+def drop_suppressed(cfg: Config, today: str, data: WeeklyData) -> None:
+    """d15: a revive candidate the user answered ``candidate [[X]] no`` stays out of the proposals until its date."""
+    try:
+        suppressed = load_suppressed(cfg)
+    except PortfolioError as e:
+        data.hygiene.append(f"{SUPPRESSED_FILE}: {e}; no candidate suppressed")
+        return
+    data.revive_candidates = [c for c in data.revive_candidates if not is_suppressed(suppressed, c.name, today)]
+
+
 # ------------------------------------------------------------- proposals ----
-OUTCOME_MARKER_RX = re.compile(r"\s·\s(applied|not understood|duplicate|already so|not applied)\b")
+OUTCOME_MARKER_RX = re.compile(r"\s·\s(?:applied \d{4}-\d{2}-\d{2}|(?:not understood|not applied):.*|duplicate|already so)\s*$")   # a marker is a line's suffix
+OUTCOME_WORD_RX = re.compile(r"\s·\s(applied|not understood|duplicate|already so|not applied)\b")   # anywhere: a proposal line must not read like one
 UNSAFE_LINE_RX = re.compile(r"<|%%|\$\$")
 
 
@@ -756,7 +823,7 @@ def is_safe_proposal_line(line: object) -> bool:
     """A proposal line or kind read from a pack or the ledger: one line with no control or invisible character, nothing that
     opens a tag, comment or math block, and no outcome marker of its own. ``build_proposals`` never produces any of these."""
     return (isinstance(line, str) and not CONTROL_RX.search(line) and not any(_is_invisible(ch) for ch in line)
-            and not UNSAFE_LINE_RX.search(line) and not OUTCOME_MARKER_RX.search(line))
+            and not UNSAFE_LINE_RX.search(line) and not OUTCOME_WORD_RX.search(line))
 
 
 def proposal_hash(line: str) -> str:
@@ -786,7 +853,8 @@ def build_proposals(cfg: Config, week: Week, data: WeeklyData) -> list[Proposal]
     for idea in data.ideas:
         if idea.status != "inbox":
             continue
-        age = (week.sunday - parse_date(idea.created)).days if parse_date(idea.created) else None
+        created = parse_date(idea.created)
+        age = (week.sunday - created).days if created is not None else None
         if age is not None and age > cfg.weekly.stale_task_days:
             lines.append(("idea", f"idea [[{clean_proposal_text(idea.name)}]] park until {park_until}: in inbox since {format_month(idea.created)}"))
         else:
@@ -1068,7 +1136,7 @@ def render_icebox(data: WeeklyData) -> list[str]:
 
 
 def render_decisions(data: WeeklyData, marker: str) -> list[str]:
-    applied = "; ".join(escape_text(a) for a in data.applied_since_last) if data.applied_since_last else "none"
+    applied = "; ".join(escape_text_keeping_links(a) for a in data.applied_since_last) if data.applied_since_last else "none"
     out = [f"> Applied since last report: {applied}", "", "Proposed (tick a box, or reply `ok 1,3` / `2 drop: reason`):", ""]
     out += [f"- [ ] {p.n} · {p.line}" for p in data.proposals] or ["(no proposals this week)"]
     out += ["", marker, "", "Your lines (one decision per line; `status|milestone|archive|idea|task|tasks|lesson|plan|move|route|candidate`):", "", "- "]
@@ -1113,6 +1181,9 @@ def render_report(cfg: Config, data: WeeklyData, model: dict | None, decisions_b
 
 
 # ----------------------------------------------------- model pack and slots ----
+REMOTE_REF_RX = re.compile(r"!?\[[^\]]*\]\s*\(|<[a-z][a-z0-9+.-]*:|\b[a-z][a-z0-9+.-]*://", re.I)   # inline link or image, autolink, bare URL
+
+
 def find_refusal_reasons(fragment: str, recognised: Callable[[str], bool] | None = None) -> list[str]:
     """Why a model fragment is refused (§5.1); empty when it is acceptable."""
     why: list[str] = []
@@ -1130,6 +1201,10 @@ def find_refusal_reasons(fragment: str, recognised: Callable[[str], bool] | None
         why.append("math block")
     if re.search(r"<[A-Za-z!/?]", fragment):
         why.append("HTML tag")
+    if REMOTE_REF_RX.search(fragment):
+        why.append("link or image with a URL")   # a rendered remote image or a click-through would carry the vault's text off the machine
+    if "![[" in fragment:
+        why.append("embed")
     fence = FenceTracker()
     for raw in fragment.split("\n"):
         # a heading, checkbox or HTML block inside a blockquote or a (nested) list item still renders as one: test the innermost line
@@ -1163,6 +1238,9 @@ def load_model_pack(text: str, recognised: Callable[[str], bool] | None = None) 
     """
     if recognised is None:
         recognised = GRAMMAR_HOOK
+    if recognised is None:
+        from portfolio_decisions import looks_like_decision   # a fragment that reads as a decision is refused; the import is lazy to avoid a cycle
+        recognised = looks_like_decision
     try:
         raw = json.loads(text)
     except json.JSONDecodeError as e:
@@ -1269,8 +1347,9 @@ def load_ledger(cfg: Config) -> tuple[dict, str | None]:
         raise PortfolioError(4, f"{path.name} is not a JSON object")
     for key in ("keys", "proposals", "batches"):
         data.setdefault(key, {})
-        if not isinstance(data[key], dict):
-            raise PortfolioError(4, f"{path.name}: {key} must be an object; fix it by hand")
+    for key in ("keys", "proposals", "batches", "replies"):   # replies is optional (6c), so an older ledger keeps its bytes
+        if key in data and (not isinstance(data[key], dict) or not all(isinstance(v, dict) for v in data[key].values())):
+            raise PortfolioError(4, f"{path.name}: {key} must be an object of objects; fix it by hand")
     for wk, entry in data["proposals"].items():
         if not isinstance(entry, dict) or not all(re.fullmatch(r"[1-9][0-9]*", k) and isinstance(v, dict) and isinstance(v.get("line"), str)
                                                  and isinstance(v.get("hash"), str) and isinstance(v.get("kind", "?"), str) for k, v in entry.items()):
@@ -1352,15 +1431,27 @@ def run_weekly(cfg: Config, args, today: str, git_dir: Path | None, out) -> int:
     if existing is not None and args.force:
         block = extract_decisions_block(existing)
         marker_in_block = find_marker("\n".join(block)) if block is not None else None
-        if block is None or marker_in_block is None or MARKER_RX.match(marker_in_block).group(1) != week.iso:
+        marker_match = MARKER_RX.match(marker_in_block) if marker_in_block is not None else None
+        if block is None or marker_match is None or marker_match.group(1) != week.iso:
             raise PortfolioError(8, f"{target.name} has no '## 10. {SECTION_TITLES[10]}' block with this week's marker; --force would lose the user's lines, nothing written")
     queue_pack = load_queue_pack(Path(args.queue_pack)) if args.queue_pack else None
+    if args.apply and not args.from_pack and not args.force:   # step 1 of the run: pending decisions land before the data is collected; --force never applies
+        from portfolio_decisions import apply_pending
+        applied_now = apply_pending(cfg, today, now, git_dir, True, sys.stderr)   # its routes wait for the decisions agent's next hourly run
+        if applied_now.done or applied_now.unknown:
+            print(f"decisions before the report: {len(applied_now.done)} applied, {len(applied_now.unknown)} not understood", file=sys.stderr)
+        for note in applied_now.hygiene:
+            print(f"decisions: {note}", file=sys.stderr)
     daily = ensure_daily_note(cfg, today) if args.apply else None
     if args.from_pack:
         data = WeeklyData.from_json(read_exact(Path(args.from_pack)))
         if data.week != week.iso:
             raise PortfolioError(2, f"pack is for {data.week}, not {week.iso}")
         check_batch_paths(cfg, data)
+        rebuilt = build_proposals(cfg, week, data)   # the proposals are a function of the pack's typed data: a pack whose lines say otherwise was edited
+        if [(p.n, p.kind, p.line) for p in rebuilt] != [(p.n, p.kind, p.line) for p in data.proposals]:
+            raise PortfolioError(2, "pack proposals do not match the pack's data; render the pack again")
+        data.proposals = rebuilt
     else:
         data = collect(cfg, week, queue_pack, today, git_dir)
     ledger, ledger_before = load_ledger(cfg)

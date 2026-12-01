@@ -359,7 +359,7 @@ def detect_eol(text: str) -> str:
 
 
 def reject_control_chars(label: str, value: str) -> None:
-    if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", value):
+    if re.search(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]", value):   # C0, C1 (CSI included), line and paragraph separators
         raise PortfolioError(2, f"{label} must not contain line breaks or control characters")
 
 
@@ -771,6 +771,7 @@ def find_note(cfg: Config, name: str, types: tuple[str, ...], dirs: tuple[str, .
 
 
 # --------------------------------------------------------- history table ----
+CURRENT_STATE_HEADING = "## Current State & Next Steps"
 HISTORY_HEADER = "| Date | From | To | Reason | By |"
 HISTORY_RULE = "|---|---|---|---|---|"
 

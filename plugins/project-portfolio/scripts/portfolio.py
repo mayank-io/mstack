@@ -51,13 +51,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))   # sibling modules, al
 
 from portfolio_core import DEFAULT_CONFIG, PortfolioError, load_config, validate_git_dir, write_changes  # noqa: E402
 from portfolio_report import lint_vault, parse_date, plan_register  # noqa: E402
-from portfolio_transitions import Plan, run_plan, transition  # noqa: E402
+from portfolio_decisions import run_decisions  # noqa: E402
+from portfolio_transitions import Plan, run_plan, transition, transition_note  # noqa: E402
 from portfolio_weekly import run_weekly  # noqa: E402
 
 
 def plan_from_args(cfg, args: argparse.Namespace, today: str) -> Plan:
     """The parsed subcommand as one typed ``transition`` call."""
-    return transition(cfg, args.command, args.page, getattr(args, "value", "") or "", args.reason, args.by, today)
+    return transition(cfg, args.command, args.page, getattr(args, "value", "") or "", args.reason, args.by, today,
+                      revive_when=getattr(args, "revive_when", None))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -79,6 +81,18 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("value")
         sp.add_argument("--reason", required=True)
         sp.add_argument("--by", default="user", help="one of vocab.bys (user | weekly | triage | user via weekly) or session:<name>")
+        if name == "set-status":
+            sp.add_argument("--revive-when", default=None, help="required for paused and icebox: a date (YYYY-MM-DD) or the condition that ends the pause")
+    sp = sub.add_parser("set-note-status", help="change the status of an idea, task or lesson note, move it (--project) or write a kept row (--keep)", parents=[common])
+    sp.add_argument("page", help="note basename or alias")
+    sp.add_argument("status", nargs="?", default=None, help="the new status (per-type vocabulary); optional with --project or --keep")
+    sp.add_argument("--reason", required=True)
+    sp.add_argument("--by", default="user")
+    sp.add_argument("--revive-when", default=None, help="idea park: a date or condition")
+    sp.add_argument("--project", default=None, help="move the note under this project or program page ([[Project - X]])")
+    sp.add_argument("--promote-to", default=None, help="lesson: project | repo-agents | vault-agents | memory")
+    sp.add_argument("--promoted-to", default=None, help="idea or lesson: where it went (a wikilink or path)")
+    sp.add_argument("--keep", action="store_true", help="write a kept history row only, once a day")
     sp = sub.add_parser("archive", help="status archived and move the page to the archived folder", parents=[common])
     sp.add_argument("page")
     sp.add_argument("--reason", required=True)
@@ -99,6 +113,12 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--fill-slots", action="store_true", help="replace the slot blocks of the existing file with --model-pack, nothing else")
     sp.add_argument("--headline-out", help="write the headline, proposals and open items here (the mail body)")
     sp.add_argument("--json", action="store_true", help="print a JSON summary")
+    sp = sub.add_parser("decisions", help="apply the decisions typed into quiet weekly reports and reply bodies; --mark records route outcomes", parents=[common])
+    sp.add_argument("--now", help="the current local time, YYYY-MM-DDTHH:MM (default: now); decides which files are quiet")
+    sp.add_argument("--replies", help="JSON file of replies: [{id, body, outbox_id, week}]")
+    sp.add_argument("--mark", action="store_true", help="record route outcomes from --keys instead of scanning")
+    sp.add_argument("--keys", help="JSON file for --mark: [{key, result}]")
+    sp.add_argument("--json", action="store_true", help="print the decision report as JSON (the only stdout)")
     args = ap.parse_args(argv)
     for key, default in (("config", DEFAULT_CONFIG), ("apply", False), ("today", None)):
         if not hasattr(args, key):
@@ -111,6 +131,13 @@ def main(argv: list[str] | None = None) -> int:
         git_dir = validate_git_dir(cfg) if args.command != "register" else None
         if args.command == "weekly":
             return run_weekly(cfg, args, today, git_dir, sys.stdout)
+        if args.command == "decisions":
+            return run_decisions(cfg, args, today, git_dir, sys.stdout)
+        if args.command == "set-note-status":
+            plan = transition_note(cfg, args.page, args.status, args.reason, args.by, today, revive_when=args.revive_when, project=args.project,
+                                   promote_to=args.promote_to, promoted_to=args.promoted_to, keep=args.keep)
+            run_plan(cfg, plan, git_dir, args.apply)
+            return 0
         if args.command == "lint":
             found = lint_vault(cfg, git_dir)
             for f in found:

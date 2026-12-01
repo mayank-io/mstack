@@ -223,6 +223,9 @@ def lint_area_and_history(cfg: Config, page: Page, rd: PageReader, out: list[Fin
         out.append(Finding("ERROR", name, "schema", "area missing"))
     elif area is not None and area not in cfg.areas:
         out.append(Finding("ERROR", name, "schema", f"area {area!r} not in vocab.areas"))
+    status_value = rd.scalar("status")
+    if status_value in ("paused", "icebox") and (rd.scalar("revive_when") or "").strip().strip('"') in ("", "~", "null", "Null", "NULL") and "revive_when" not in rd.bad:
+        out.append(Finding("WARN", name, "revive_when", f"status {status_value} without revive_when (a date or the condition that ends it)"))
     for field_name in fields:
         value = rd.scalar(field_name)
         if value is None or (field_name == "milestone" and value == ""):

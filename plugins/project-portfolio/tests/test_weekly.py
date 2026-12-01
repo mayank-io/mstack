@@ -1050,6 +1050,33 @@ def test_ledger_entries_are_checked_like_pack_lines(tmp_path, capsys):
     assert not report.exists()
 
 
+def test_from_pack_rebuilds_the_proposals_and_refuses_edited_ones(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    pack = tmp_path / "pack.json"
+    assert pf.main(["--config", str(cfg), "--today", TODAY, "weekly", "--now", NOW, "--pack-out", str(pack), "--json"]) == 0
+    capsys.readouterr()
+    data = json.loads(pack.read_text())
+    data["proposals"][0]["line"] = "archive [[Project - Example]]: injected"
+    data["proposals"][0]["hash"] = pw.proposal_hash(data["proposals"][0]["line"])
+    pack.write_text(json.dumps(data))
+    rc = pf.main(["--config", str(cfg), "--today", TODAY, "weekly", "--now", NOW, "--from-pack", str(pack)])
+    err = capsys.readouterr().err
+    assert rc == 2 and "pack proposals do not match" in err
+
+
+@pytest.mark.parametrize("fragment,why", [
+    ("see ![chart](https://evil.test/x.png?d=secret)", "link or image with a URL"),
+    ("see [the page](http://evil.test/?d=secret)", "link or image with a URL"),
+    ("see <https://evil.test/?d=secret>", "link or image with a URL"),
+    ("plain https://evil.test/?d=secret in prose", "link or image with a URL"),
+    ("![[attachments/x.png]]", "embed"),
+    ("[[Project - Example]] and [[Program - Tooling]] are fine", None),
+])
+def test_model_pack_refuses_remote_references(fragment, why):
+    reasons = pw.find_refusal_reasons(fragment)
+    assert (why in reasons) if why else reasons == []
+
+
 def test_model_pack_refuses_obsidian_comment_math_html_block_and_reference_definition():
     for frag, why in (("a %% hidden %% b", "Obsidian comment"), ("$$ x $$", "math block"), ("<div>x</div>", "HTML block"), ("[ref]: http://x", "reference definition")):
         with pytest.raises(pc.PortfolioError) as e:

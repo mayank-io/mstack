@@ -9,18 +9,23 @@ the tag and writes every file atomically. Both are typed so the weekly decisions
 """
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
 from portfolio_core import (
-    Change, Config, DailyNote, MirrorLock, Page, PortfolioError, ensure_daily_note, escape_cell, find_page, format_history_row,
-    format_wikilink, format_yaml_scalar, insert_daily_line, insert_history_row, newest_history_row, parse_date,
-    parse_link_target, reject_control_chars, tag_mirror, verify_unchanged, write_changes,
+    CURRENT_STATE_HEADING, NOTE_TYPES, Change, Config, DailyNote, MirrorLock, NoteIndex, Page, PortfolioError, ensure_daily_note,
+    escape_cell, find_note, find_page, format_history_row, format_wikilink, format_yaml_scalar, insert_daily_line, insert_history_row,
+    newest_history_row, parse_date, parse_link_target, reject_control_chars, tag_mirror, verify_unchanged, write_changes,
 )
 
 PAGE_COMMANDS = ("set-status", "set-milestone", "set-program", "set-area", "archive")
+REVIVE_STATUSES = ("paused", "icebox")
+PROMOTE_TARGETS = ("project", "repo-agents", "vault-agents", "memory")
+NEXT_STEPS_LINE = "**Next steps:**"
+LAST_UPDATED_PREFIX = "**Last updated:**"
 SESSION_BY_PREFIX = "session:"
 
 
@@ -157,15 +162,9 @@ def apply_transition(cfg: Config, page: Page, field_name: str, new: str, reason:
     return old_cmp, new_cmp
 
 
-def transition(cfg: Config, command: str, page_name: str, value: str, reason: str, by: str, today: str,
-               ws: WorkingSet | None = None) -> Plan:
-    """Plan one page command onto ``ws`` (a fresh set when None) and return the set's plan. ``value`` is ignored for archive.
-
-    Raises PortfolioError and writes nothing. A failure leaves ``ws`` as it was before the call.
-    """
-    if command not in PAGE_COMMANDS:
-        raise PortfolioError(2, f"unknown command {command!r}")
-    for label, val in (("reason", reason), ("by", by), ("value", value or "")):
+def validate_common(cfg: Config, reason: str, by: str, today: str, ws: WorkingSet | None, *values: str) -> None:
+    """The checks every planned change shares: printable reason and by, a known by, a real date that matches the set's."""
+    for label, val in (("reason", reason), ("by", by), *(("value", v or "") for v in values)):
         reject_control_chars(label, val)
         if label != "value" and not val.strip():
             raise PortfolioError(2, f"{label} must not be empty")
@@ -174,11 +173,40 @@ def transition(cfg: Config, command: str, page_name: str, value: str, reason: st
         raise PortfolioError(2, f"today must be a real YYYY-MM-DD date, got {today!r}")
     if ws is not None and ws.today != today:
         raise PortfolioError(2, f"today {today!r} differs from the working set's {ws.today!r}")
+
+
+def commit_to_set(ws: WorkingSet, page: Page, line: str, command: str, new_path: Path | None = None) -> Plan:
+    """Add the daily line, run the heading check, then store the page: a daily note without the block is exit 4 before the set changes."""
+    ws.add_daily_line(line)   # before put_page: ensure_daily_note may raise, and then the set must not hold a half transition
+    try:
+        ws.daily_text(ws.daily_lines)
+    except PortfolioError:
+        ws.daily_lines.pop()
+        raise
+    ws.put_page(page, new_path)
+    ws.commands.append(command)
+    return ws.plan()
+
+
+def transition(cfg: Config, command: str, page_name: str, value: str, reason: str, by: str, today: str,
+               ws: WorkingSet | None = None, revive_when: str | None = None) -> Plan:
+    """Plan one page command onto ``ws`` (a fresh set when None) and return the set's plan. ``value`` is ignored for archive.
+
+    ``revive_when`` is required for set-status paused or icebox (a date or a condition) and written to the page; a status of
+    active or completed clears it. Raises PortfolioError and writes nothing. A failure leaves ``ws`` as it was before the call.
+    """
+    if command not in PAGE_COMMANDS:
+        raise PortfolioError(2, f"unknown command {command!r}")
+    validate_common(cfg, reason, by, today, ws, value, revive_when or "")
     ws = ws if ws is not None else WorkingSet(cfg, today)
     page = ws.read_page(find_page(cfg, page_name))
     if command == "set-status":
         if value.strip() == "archived":
             raise PortfolioError(2, "use the archive command for status archived; it also moves the page")
+        if value.strip() in REVIVE_STATUSES and not (revive_when or "").strip():
+            raise PortfolioError(2, f"status {value.strip()} needs --revive-when: a date (YYYY-MM-DD) or the condition that ends the pause")
+        if value.strip() not in REVIVE_STATUSES and (revive_when or "").strip():
+            raise PortfolioError(2, f"--revive-when goes with {' or '.join(REVIVE_STATUSES)}, not {value.strip()}")
         field_name = "status"
     elif command == "archive":
         field_name, value = "status", "archived"
@@ -195,23 +223,163 @@ def transition(cfg: Config, command: str, page_name: str, value: str, reason: st
         old = new = "archived"   # already archived in frontmatter: only the move is missing, no history row
         field_name = "moved"
     else:
-        old, new = apply_transition(cfg, page, field_name, value, reason, by, today, ws)
+        try:
+            old, new = apply_transition(cfg, page, field_name, value, reason, by, today, ws)
+        except PortfolioError as e:
+            current = page.get("revive_when") or ""
+            wanted = (revive_when or "").strip()
+            if e.code != 3 or command != "set-status" or not wanted or current == wanted:
+                raise
+            old, new, field_name = current or "—", wanted, "revive_when"   # same status, a new date or condition
+            insert_history_row(page, cfg.history_heading, format_history_row(today, field_name, current, new, reason, by))
+    if command == "set-status":
+        wanted = (revive_when or "").strip()
+        if wanted:
+            page.set("revive_when", format_yaml_scalar(wanted))
+        elif new in ("active", "completed") and (page.get("revive_when") or "").strip():
+            page.set("revive_when", '""')   # the pause is over; the condition would read as live in the weekly report
     new_path = None
     if command == "archive" and outside_archive:
         new_path = cfg.archived / page.path.name   # a file already there makes find_page ambiguous, so it cannot be reached here; verify_unchanged guards the race
     esc = escape_cell
     line = f"- project-portfolio | [[{esc(page.basename)}]] | {field_name}: {esc(old or '—')} → {esc(new)} | {esc(reason)} | {esc(by)}"
-    ws.add_daily_line(line)   # before put_page: ensure_daily_note may raise, and then the set must not hold a half transition
-    try:
-        ws.daily_text(ws.daily_lines)   # the heading check: a daily note without the block is exit 4 before the set changes
-    except PortfolioError:
-        ws.daily_lines.pop()
-        raise
-    ws.put_page(page, new_path)
+    plan = commit_to_set(ws, page, line, command, new_path)
     if command == "archive":
         ws.archived.add(page.path)
-    ws.commands.append(command)
-    return ws.plan()
+    return plan
+
+
+def transition_note(cfg: Config, name: str, status: str | None, reason: str, by: str, today: str, ws: WorkingSet | None = None, *,
+                    revive_when: str | None = None, project: str | None = None, promote_to: str | None = None,
+                    promoted_to: str | None = None, keep: bool = False, index: NoteIndex | None = None, path: Path | None = None) -> Plan:
+    """Plan a status change, a move (``project`` alone) or a ``kept`` row on an idea, task or lesson note (§5.3).
+
+    ``status`` is validated against the note type's vocabulary. ``keep`` writes one ``kept`` history row and nothing else,
+    once per day (exit 3 when today's row exists). Flags set their frontmatter key: ``revive_when`` (idea park), ``promote_to``
+    (lesson, one of PROMOTE_TARGETS), ``promoted_to`` (idea or lesson, where it went); a flag whose value the note already
+    carries changes nothing, so re-running the same call is exit 3. ``path`` names the note file directly (a frozen batch).
+    """
+    validate_common(cfg, reason, by, today, ws, status or "", revive_when or "", project or "", promote_to or "", promoted_to or "")
+    if status is None and project is None and not keep:
+        raise PortfolioError(2, "give a status, --project (a move) or --keep")
+    if keep and (status is not None or project is not None or revive_when or promote_to or promoted_to):
+        raise PortfolioError(2, "--keep writes a kept row only; it takes no status, project or flag")
+    ws = ws if ws is not None else WorkingSet(cfg, today)
+    page = ws.read_page(Page.read(path) if path is not None else find_note(cfg, name, NOTE_TYPES, index=index))
+    ntype = page.get("type") or ""
+    if ntype not in NOTE_TYPES:
+        raise PortfolioError(2, f"{page.basename} is type {ntype!r}, not {' or '.join(NOTE_TYPES)}")
+    old = (page.get("status") or "").strip()
+    rows: list[str] = []
+    descs: list[str] = []
+    if keep:
+        newest = newest_history_row(page, cfg.history_heading, "kept")
+        if newest and newest.get("date") == today:
+            raise PortfolioError(3, f"{page.basename}: already kept today")
+        rows.append(format_history_row(today, "kept", old, old, reason, by))
+        descs.append(f"kept: {old or '—'}")
+    else:
+        if status is not None:
+            status = status.strip()
+            allowed = cfg.statuses_for(ntype)
+            if status not in allowed:
+                raise PortfolioError(2, f"{ntype} status {status!r} not in {allowed}")
+        if project is not None:
+            target = find_page(cfg, parse_link_target(project) or project)
+            target = ws.read_page(target)
+            if target.get("type") not in ("project", "program"):
+                raise PortfolioError(2, f"{target.basename} is not a project or program page")
+            if (target.get("status") or "") in ("archived", "completed"):
+                raise PortfolioError(2, f"{target.basename} is {target.get('status')}; a note cannot move under it")
+            old_p = parse_link_target(page.get("project"))
+            if old_p != target.basename:
+                page.set("project", format_wikilink(target.basename))
+                rows.append(format_history_row(today, "project", old_p, target.basename, reason, by))
+                descs.append(f"project: {old_p or '—'} → {target.basename}")
+            elif status is None:
+                raise PortfolioError(3, f"{page.basename}: already under [[{target.basename}]]")
+        if status is not None and status != old:
+            page.set("status", status)
+            rows.append(format_history_row(today, "status", old, status, reason, by))
+            descs.append(f"status: {old or '—'} → {status}")
+        if promote_to is not None:
+            if ntype != "lesson":
+                raise PortfolioError(2, f"{page.basename}: promote_to is a lesson field")
+            if promote_to not in PROMOTE_TARGETS:
+                raise PortfolioError(2, f"promote_to {promote_to!r} not in {PROMOTE_TARGETS}")
+            if set_scalar_if_changed(page, "promote_to", promote_to, quote=False):
+                descs.append(f"promote_to: {promote_to}")
+        if promoted_to is not None:
+            if ntype == "task":
+                raise PortfolioError(2, f"{page.basename}: promoted_to is an idea or lesson field")
+            if set_scalar_if_changed(page, "promoted_to", promoted_to.strip()):
+                descs.append(f"promoted_to: {promoted_to.strip()}")
+        if revive_when is not None and revive_when.strip():
+            if ntype != "idea":
+                raise PortfolioError(2, f"{page.basename}: revive_when is an idea field")
+            if set_scalar_if_changed(page, "revive_when", revive_when.strip()):
+                descs.append(f"revive_when: {revive_when.strip()}")
+        elif ntype == "idea" and status is not None and status != "parked" and (page.get("revive_when") or "").strip():
+            page.set("revive_when", '""')   # the park is over
+        if status is not None and status == old and not descs:
+            raise PortfolioError(3, f"{page.basename}: status is already {status!r}")
+        if not rows and not descs:
+            raise PortfolioError(3, f"{page.basename}: nothing to change")
+    for row in rows:
+        insert_history_row(page, cfg.history_heading, row)
+    esc = escape_cell
+    line = f"- project-portfolio | [[{esc(page.basename)}]] | {esc('; '.join(descs))} | {esc(reason)} | {esc(by)}"
+    return commit_to_set(ws, page, line, "set-note-status")
+
+
+def set_scalar_if_changed(page: Page, key: str, value: str, quote: bool = True) -> bool:
+    """Write ``key: value`` only when the note does not already carry that value; the re-run of a decision then changes nothing."""
+    if (page.get(key) or "") == value:   # Page.get already unquotes
+        return False
+    page.set(key, format_yaml_scalar(value) if quote else value)
+    return True
+
+
+def plan_next_step(cfg: Config, page_name: str, text: str, by: str, today: str, ws: WorkingSet | None = None) -> Plan:
+    """Plan d12: add ``- [ ] YYYY-MM-DD (weekly): text`` under ``**Next steps:**`` of the page's current-state section and bump
+    ``**Last updated:**``. Exit 3 when the identical step is already there; a program page or a missing heading is exit 2."""
+    validate_common(cfg, "plan", by, today, ws, text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        raise PortfolioError(2, "plan text must not be empty")
+    ws = ws if ws is not None else WorkingSet(cfg, today)
+    page = ws.read_page(find_page(cfg, page_name))
+    if page.get("type") == "program":
+        raise PortfolioError(2, f"{page.basename}: a plan line belongs on a leaf project, not a program page")
+    if (page.get("status") or "") == "archived" or page.path in ws.archived:
+        raise PortfolioError(2, f"{page.basename}: an archived project takes no plan line")
+    start = page.find_heading(CURRENT_STATE_HEADING)
+    if start is None:
+        raise PortfolioError(2, f"{page.basename}: no '{CURRENT_STATE_HEADING}' heading")
+    end = next((i for i in range(start + 1, len(page.lines)) if page.lines[i].rstrip("\r").startswith("## ")), len(page.lines))
+    steps = next((i for i in range(start + 1, end) if page.lines[i].rstrip("\r").strip() == NEXT_STEPS_LINE), None)
+    if steps is None:
+        raise PortfolioError(2, f"{page.basename}: no '{NEXT_STEPS_LINE}' line under {CURRENT_STATE_HEADING}")
+    cr = "\r" if page.eol == "\r\n" else ""
+    suffix = f"(weekly): {text}"
+    if any(page.lines[i].rstrip("\r").strip().endswith(suffix) for i in range(steps + 1, end)):
+        raise PortfolioError(3, f"{page.basename}: that step is already listed")
+    last = steps
+    for i in range(steps + 1, end):
+        ln = page.lines[i].rstrip("\r")
+        if ln.strip() == "" or re.match(r"\s*(?:[-*+]|\d+[.)])\s", ln) or (ln.startswith((" ", "\t")) and last > steps):
+            if ln.strip():
+                last = i   # a list item, or an indented continuation of the item above
+            continue
+        break
+    for i in range(start + 1, end):
+        if page.lines[i].rstrip("\r").startswith(LAST_UPDATED_PREFIX):
+            page.lines[i] = f"{LAST_UPDATED_PREFIX} {today}{cr}"
+            break
+    page.lines.insert(last + 1, f"- [ ] {today} {suffix}{cr}")
+    esc = escape_cell
+    line = f"- project-portfolio | [[{esc(page.basename)}]] | plan: {esc(text)} | weekly decision | {esc(by)}"
+    return commit_to_set(ws, page, line, "plan")
 
 
 def find_daily_change(plan: Plan) -> Change:

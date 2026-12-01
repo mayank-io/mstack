@@ -131,7 +131,7 @@ def daily_text(vault: Path) -> str:
 # ------------------------------------------------------------- smoke table ----
 def test_01_dry_run_prints_diff_and_writes_nothing(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
-    rc, out, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, out, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 0
     assert "-status: active" in out and "+status: paused" in out
     assert f"+status_since: {TODAY}" in out
@@ -143,7 +143,7 @@ def test_01_dry_run_prints_diff_and_writes_nothing(tmp_path, capsys):
 
 def test_02_apply_writes_page_daily_line_and_tag(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path, git=True)
-    rc, out, err = run(cfg, "set-status", "Example", "paused", "--reason", "pausing for M2", "--apply", capsys=capsys)
+    rc, out, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "pausing for M2", "--apply", capsys=capsys)
     assert rc == 0, err
     text = page_text(vault)
     assert "\nstatus: paused\n" in text and f"\nstatus_since: {TODAY}\n" in text
@@ -169,7 +169,7 @@ def test_03_bad_status_rejected(tmp_path, capsys):
 
 def test_04_program_pages_carry_no_status(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
-    rc, _, err = run(cfg, "set-status", "Program - Tooling", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Program - Tooling", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "program pages carry no status" in err
 
 
@@ -239,7 +239,7 @@ def test_09_archive_moves_page(tmp_path, capsys):
 
 def test_10_history_table_created_at_the_end_when_no_notes_heading(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
-    run(cfg, "set-status", "Example", "icebox", "--reason", "r", "--apply", capsys=capsys)
+    run(cfg, "set-status", "Example", "icebox", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     text = page_text(vault)
     hist = text.index("## Status history")
     assert text.index("## Overview") < hist and "\n## " not in text[hist + 3:]
@@ -248,7 +248,7 @@ def test_10_history_table_created_at_the_end_when_no_notes_heading(tmp_path, cap
 
 def test_10b_second_row_goes_on_top(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
-    run(cfg, "set-status", "Example", "paused", "--reason", "one", "--apply", capsys=capsys)
+    run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "one", "--apply", capsys=capsys)
     run(cfg, "set-status", "Example", "active", "--reason", "two", "--apply", capsys=capsys)
     text = page_text(vault)
     assert text.index("| two |") < text.index("| one |")
@@ -259,7 +259,7 @@ def test_10b_second_row_goes_on_top(tmp_path, capsys):
 def test_11_daily_note_without_notes_block(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     (vault / "Daily Notes" / f"{TODAY}.md").write_text("# free form\n\n- a line\n")
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 4 and "no '## Notes' block" in err
     assert page_text(vault) == PAGE
 
@@ -267,7 +267,7 @@ def test_11_daily_note_without_notes_block(tmp_path, capsys):
 def test_11b_daily_note_missing(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     (vault / "Daily Notes" / f"{TODAY}.md").unlink()
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 4 and "daily note missing" in err
 
 
@@ -276,7 +276,7 @@ def test_12_mirror_lock_held_by_live_pid(tmp_path, capsys):
     lock = tmp_path / "mirror.git" / "writer.lock"
     lock.mkdir()
     (lock / "owner").write_text(f"{os.getpid()}\n")
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 5 and "mirror locked by pid" in err
     assert page_text(vault) == PAGE and daily_text(vault) == DAILY
     assert lock.is_dir()  # never removes a live holder's lock
@@ -287,7 +287,7 @@ def test_12b_stale_lock_with_dead_owner_is_removed_and_run_proceeds(tmp_path, ca
     lock = tmp_path / "mirror.git" / "writer.lock"
     lock.mkdir()
     (lock / "owner").write_text("999999\n")
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and "status: paused" in page_text(vault)
     assert not lock.exists()  # released after the run
 
@@ -297,7 +297,7 @@ def test_12c_fresh_ownerless_lock_means_being_taken(tmp_path, capsys):
     lock = tmp_path / "mirror.git" / "writer.lock"
     lock.mkdir()
     before = page_text(vault).encode()
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 5 and "being taken" in err
     assert (vault / "Notes/Projects/Project - Example.md").read_bytes() == before and lock.is_dir()
 
@@ -308,13 +308,13 @@ def test_12d_stale_lock_that_cannot_be_removed(tmp_path, capsys):
     lock.mkdir()
     (lock / "owner").write_text("999999\n")
     (lock / "junk").mkdir()   # a directory inside the lock cannot be unlinked
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 5 and "remove it by hand" in err
 
 
 def test_13_apply_without_git_dir_warns_and_writes(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and "no mirror tag" in err
     assert "status: paused" in page_text(vault)
 
@@ -322,9 +322,9 @@ def test_13_apply_without_git_dir_warns_and_writes(tmp_path, capsys):
 def test_14_missing_config_key(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     cfg.write_text(cfg.read_text().replace('history_heading = "## Status history"\n', ""))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "vocab.history_heading" in err
-    rc, _, err = run(tmp_path / "nope.toml", "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(tmp_path / "nope.toml", "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "config not found" in err
 
 
@@ -333,7 +333,7 @@ def test_15_crlf_frontmatter_and_body_status_untouched(tmp_path, capsys):
     crlf = PAGE.replace("\n", "\r\n", 12)  # frontmatter and title in CRLF, body in LF
     with open(vault / "Notes/Projects/Project - Example.md", "w", newline="") as fh:
         fh.write(crlf)
-    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0
     with open(vault / "Notes/Projects/Project - Example.md", newline="") as fh:
         text = fh.read()
@@ -428,9 +428,9 @@ def test_daily_line_insert_positions():
 def test_find_page_ambiguous_and_prefixless(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     (vault / "Notes/Projects/Archived/Project - Example.md").write_text(PAGE)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "more than one page" in err
-    rc, _, err = run(cfg, "set-status", "Nope", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Nope", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "no page named" in err
 
 
@@ -449,7 +449,7 @@ def test_help_runs():
 
 def test_bad_today_rejected(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
-    rc = pf.main(["--config", str(cfg), "--today", "yesterday", "set-status", "Example", "paused", "--reason", "r"])
+    rc = pf.main(["--config", str(cfg), "--today", "yesterday", "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r"])
     assert rc == 2
 
 
@@ -460,7 +460,7 @@ def test_inline_comment_is_not_part_of_the_value(tmp_path, capsys):
     p.write_text(PAGE.replace("status: active", "status: active # active | paused | icebox"))
     rc, out, err = run(cfg, "set-status", "Example", "active", "--reason", "r", capsys=capsys)
     assert rc == 0 and "-status:" not in out and "(recorded; value unchanged)" in out   # already active; the comment is not compared; only the row is recorded
-    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and "status: paused # active | paused | icebox\n" in page_text(vault)
     assert f"| {TODAY} | status: active | status: paused | r | user |" in page_text(vault)
 
@@ -473,14 +473,14 @@ def test_list_or_block_values_are_refused(tmp_path, capsys):
     rc, _, err = run(cfg, "set-program", "Example", "Program - Platform", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 2 and "not a plain scalar" in err and p.read_text() == before
     p.write_text(PAGE.replace("status: active", "status: |\n  active"))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "not a plain scalar" in err
 
 
 def test_duplicate_key_is_refused(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     (vault / "Notes/Projects/Project - Example.md").write_text(PAGE.replace("status: active\n", "status: active\nstatus: paused\n"))
-    rc, _, err = run(cfg, "set-status", "Example", "icebox", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "icebox", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "appears 2 times" in err
 
 
@@ -488,7 +488,7 @@ def test_find_page_refuses_other_note_types(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     (vault / "Notes/Projects/Tasks").mkdir()
     (vault / "Notes/Projects/Tasks/Fix bug.md").write_text("---\ntype: task\nstatus: todo\n---\n")
-    rc, _, err = run(cfg, "set-status", "Fix bug", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Fix bug", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 2 and "type 'task'" in err
     assert "status: todo" in (vault / "Notes/Projects/Tasks/Fix bug.md").read_text()
 
@@ -502,7 +502,7 @@ def test_edit_during_run_is_detected_and_nothing_written(tmp_path, capsys, monke
         page.write_text(PAGE + "\nnew line typed meanwhile\n")
         return original(changes)
     monkeypatch.setattr(pt, "write_changes", racing)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 7 and "changed since the plan" in err
     assert page.read_text() == PAGE + "\nnew line typed meanwhile\n" and daily_text(vault) == DAILY
 
@@ -517,7 +517,7 @@ def test_write_failure_restores_the_page(tmp_path, capsys, monkeypatch):
             raise OSError("disk full")
         return real_replace(src, dst)
     monkeypatch.setattr(os, "replace", flaky)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 4 and "originals were restored" in err
     assert page_text(vault) == PAGE and daily_text(vault) == DAILY
     assert not list(vault.rglob("*.portfolio-tmp"))
@@ -527,7 +527,7 @@ def test_tag_holds_the_current_page_and_daily_line_names_it(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path, git=True)
     page = vault / "Notes/Projects/Project - Example.md"
     page.write_text(PAGE.replace("- something", "- something\n- an uncommitted edit"))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0
     tag = err.split("tag ")[1].split()[0]
     gd = str(tmp_path / "mirror.git")
@@ -539,8 +539,8 @@ def test_tag_holds_the_current_page_and_daily_line_names_it(tmp_path, capsys):
 
 def test_two_applies_in_one_second_get_distinct_tags(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path, git=True)
-    run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
-    rc, _, err = run(cfg, "set-status", "Example", "icebox", "--reason", "r", "--apply", capsys=capsys)
+    run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "icebox", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0
     gd = str(tmp_path / "mirror.git")
     env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
@@ -561,7 +561,7 @@ def test_fully_crlf_page_and_daily_note_stay_crlf(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     (vault / "Notes/Projects/Project - Example.md").write_bytes(PAGE.replace("\n", "\r\n").encode())
     (vault / "Daily Notes" / f"{TODAY}.md").write_bytes(DAILY.replace("\n", "\r\n").encode())
-    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0
     for f in (vault / "Notes/Projects/Project - Example.md", vault / "Daily Notes" / f"{TODAY}.md"):
         b = f.read_bytes()
@@ -585,10 +585,10 @@ def test_set_status_archived_points_at_archive(tmp_path, capsys):
 def test_error_mapping(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     cfg.write_text(cfg.read_text() + "\nthis is = not toml\n")
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "not valid TOML" in err
     vault, cfg = make_vault(tmp_path / "b")
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--today", "2026-13-45", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--today", "2026-13-45", capsys=capsys)
     assert rc == 2 and "real date" in err
 
 
@@ -596,7 +596,7 @@ def test_bom_is_kept(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     p = vault / "Notes/Projects/Project - Example.md"
     p.write_bytes(("\ufeff" + PAGE).encode("utf-8"))
-    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and p.read_bytes().startswith("\ufeff---".encode("utf-8")) and "status: paused" in p.read_text()
 
 
@@ -620,7 +620,7 @@ def test_interrupt_between_writes_rolls_back(tmp_path, capsys, monkeypatch):
         return real_replace(src, dst)
     monkeypatch.setattr(os, "replace", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+        run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert page_text(vault) == PAGE and daily_text(vault) == DAILY
     assert not list(vault.rglob("*.portfolio-*"))
 
@@ -641,7 +641,7 @@ def test_restore_failure_is_reported_as_9(tmp_path, capsys, monkeypatch):
         seen.append(Path(dst))
         return real_replace(src, dst)
     monkeypatch.setattr(os, "replace", flaky)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 9 and "could not be restored" in err and page.name in err
 
 
@@ -655,7 +655,7 @@ def test_tag_is_printed_before_the_write_and_lock_released_on_failure(tmp_path, 
             raise OSError("disk full")
         return real_replace(src, dst)
     monkeypatch.setattr(os, "replace", flaky)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 4 and "restore point: tag pre-set-status-" in err
     assert not (tmp_path / "mirror.git" / "writer.lock").exists()
     assert page_text(vault) == PAGE
@@ -674,7 +674,7 @@ def test_archive_of_already_archived_page_only_moves_it(tmp_path, capsys):
 
 def test_pipes_in_reason_are_escaped_in_the_daily_line(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
-    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "a | b", "--apply", capsys=capsys)
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "a | b", "--apply", capsys=capsys)
     assert rc == 0
     line = next(ln for ln in daily_text(vault).splitlines() if ln.startswith("- project-portfolio"))
     assert pc.split_row("|" + line[2:] + "|")[3] == "a | b"
@@ -696,14 +696,14 @@ def test_daily_block_ends_at_same_level_heading(tmp_path):
 def test_config_errors(tmp_path, capsys, edit, code, needle):
     vault, cfg = make_vault(tmp_path)
     cfg.write_text(cfg.read_text().replace(*edit))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == code and needle in err
 
 
 def test_vault_path_not_a_directory_is_4(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     cfg.write_text(cfg.read_text().replace(f'path = "{vault}"', f'path = "{vault}/nope"'))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 4 and "not a directory" in err
 
 
@@ -711,7 +711,7 @@ def test_git_dir_not_a_git_dir_is_6(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     (tmp_path / "plain").mkdir()
     cfg.write_text(cfg.read_text().replace('git_dir = ""', f'git_dir = "{tmp_path / "plain"}"'))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 6 and "not a git dir" in err
 
 
@@ -724,7 +724,7 @@ def test_git_failure_releases_lock_and_writes_nothing(tmp_path, capsys, monkeypa
             return subprocess.CompletedProcess(args, 128, "", "fatal: boom")
         return real(git_dir, work_tree, *args)
     monkeypatch.setattr(pc, "run_git", failing)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 6 and "fatal: boom" in err
     assert not (tmp_path / "mirror.git" / "writer.lock").exists() and page_text(vault) == PAGE
 
@@ -732,10 +732,10 @@ def test_git_failure_releases_lock_and_writes_nothing(tmp_path, capsys, monkeypa
 def test_unexpected_exception_is_9_and_oserror_is_4(tmp_path, capsys, monkeypatch):
     vault, cfg = make_vault(tmp_path)
     monkeypatch.setattr(pf, "plan_from_args", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 9 and "exit 9" in err
     monkeypatch.setattr(pf, "plan_from_args", lambda *a: (_ for _ in ()).throw(OSError("y")))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 4 and "file error" in err
 
 
@@ -975,7 +975,7 @@ def test_edit_under_lock_leaves_no_commit_or_tag(tmp_path, capsys, monkeypatch):
         page.write_text(PAGE + "\nedited under the lock\n")
         return original(self)
     monkeypatch.setattr(pc.MirrorLock, "__enter__", racing)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 7 and "changed since the plan" in err
     assert mirror_git(tmp_path, "tag") == "" and mirror_git(tmp_path, "rev-list", "--count", "HEAD").strip() == "1"
     assert not (tmp_path / "mirror.git" / "writer.lock").exists()
@@ -1029,7 +1029,7 @@ def test_run_git_ignores_inherited_git_env_and_literal_pathspecs(tmp_path, capsy
     subprocess.run(["git", "--git-dir", str(tmp_path / "mirror.git"), "--work-tree", str(vault), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"], check=True, env=git_env())
     sibling.write_text(LEAF_OK + "\ndirty sibling\n")
     glob_page.write_text(glob_page.read_text() + "\ndirty self\n")
-    rc, _, err = run(cfg, "set-status", "Project - a*", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Project - a*", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0, err
     tags = mirror_git(tmp_path, "tag").split()
     assert len(tags) == 1 and subprocess.run(["git", "--git-dir", str(other), "tag"], capture_output=True, text=True, env=git_env()).stdout == ""
@@ -1063,7 +1063,7 @@ def test_symlinked_target_is_not_followed(tmp_path, capsys):
     page = vault / "Notes/Projects/Project - Example.md"
     page.unlink()
     page.symlink_to(outside)
-    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and outside.read_text() == PAGE and not page.is_symlink() and "status: paused" in page.read_text()
 
 
@@ -1088,7 +1088,7 @@ def test_old_locks_are_reaped(tmp_path, capsys, owner, age):
         (lock / "owner").write_text(owner + "\n")
     t = dt.datetime.now().timestamp() - age
     os.utime(lock, (t, t))
-    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and not lock.exists()
 
 
@@ -1234,7 +1234,7 @@ def test_format_wikilink_quotes(tmp_path):
 def test_config_paths_must_be_vault_relative(tmp_path, capsys, edit):
     vault, cfg = make_vault(tmp_path)
     cfg.write_text(cfg.read_text().replace(*edit))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "relative path inside the vault" in err
 
 
@@ -1258,7 +1258,7 @@ def test_12d_graveyard_is_reported(tmp_path, capsys):
     lock.mkdir()
     (lock / "owner").write_text("999999\n")
     (lock / "junk").mkdir()
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 5 and "moved to" in err and list((tmp_path / "mirror.git").glob("writer.lock.stale-*"))
 
 
@@ -1399,7 +1399,7 @@ def test_comment_line_does_not_hide_a_block_list(tmp_path, capsys):
     rc, _, err = run(cfg, "set-program", "Example", "Program - Platform", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 2 and "not a plain scalar" in err and p.read_text() == before
     p.write_text(PAGE.replace("status: active", "status: active\n  # indented note"))
-    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 0   # an indented comment is not a continuation
 
 
@@ -1421,7 +1421,7 @@ def test_tag_mirror_snapshots_untracked_files_and_tolerates_reverted_staging(tmp
     subprocess.run(["git", "--git-dir", str(gd), "--work-tree", str(vault), "add", "-A"], check=True, env=git_env())
     subprocess.run(["git", "--git-dir", str(gd), "--work-tree", str(vault), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"], check=True, env=git_env())
     (vault / "Daily Notes" / f"{TODAY}.md").write_text(DAILY)   # untracked again
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0
     tag = err.split("tag ")[1].split()[0]
     assert "Daily Notes/" in mirror_git(tmp_path, "show", "--name-only", "--format=", tag)
@@ -1435,11 +1435,11 @@ def test_split_row_handles_escaped_backslash_before_pipe():
 def test_config_rejects_relative_vault_and_fancy_vocab(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     cfg.write_text(cfg.read_text().replace(f'path = "{vault}"', 'path = "relative/vault"'))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "absolute path" in err
     vault, cfg = make_vault(tmp_path / "b")
     cfg.write_text(cfg.read_text().replace('"work"]', '"work: now"]'))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 2 and "plain words" in err
 
 
@@ -1492,7 +1492,7 @@ def test_single_inline_repo_and_md_suffix_argument(tmp_path, capsys):
     write_leaf(vault, "Second", LEAF_OK)
     rc, out, _ = lint(cfg, capsys)
     assert rc == 0, out
-    rc, _, err = run(cfg, "set-status", "Project - Example.md", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Project - Example.md", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 0
 
 
@@ -1514,7 +1514,7 @@ def test_archive_with_a_copy_already_in_the_archive_is_ambiguous(tmp_path, capsy
 def test_unreadable_or_missing_projects_dir(tmp_path, capsys, monkeypatch):
     vault, cfg = make_vault(tmp_path)
     monkeypatch.setattr(pc.os, "listdir", lambda p: (_ for _ in ()).throw(PermissionError("denied")))
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", capsys=capsys)
     assert rc == 4 and "Full Disk Access" in err
     monkeypatch.undo()
     shutil.rmtree(vault / "Notes/Projects")
@@ -1539,7 +1539,7 @@ def test_git_missing_is_exit_6(tmp_path, capsys, monkeypatch):
     vault, cfg = make_vault(tmp_path, git=True)
     monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
     (tmp_path / "empty-bin").mkdir()
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 6 and "git is not installed" in err and page_text(vault) == PAGE
 
 
@@ -1549,7 +1549,7 @@ def test_staged_then_reverted_page_still_gets_a_tag(tmp_path, capsys):
     page.write_text(PAGE + "\nx\n")
     subprocess.run(["git", "--git-dir", str(tmp_path / "mirror.git"), "--work-tree", str(vault), "add", "--", "Notes/Projects/Project - Example.md"], check=True, env=git_env())
     page.write_text(PAGE)   # index differs from HEAD, work tree matches HEAD
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and "restore point: tag" in err
     assert mirror_git(tmp_path, "rev-list", "--count", "HEAD").strip() == "1"
 
@@ -1598,7 +1598,7 @@ def test_set_status_archived_with_spaces_is_still_refused(tmp_path, capsys):
 
 def test_today_rejects_iso_week_dates(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--today", "2026-W01-1", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--today", "2026-W01-1", capsys=capsys)
     assert rc == 2 and "YYYY-MM-DD" in err
 
 
@@ -1828,7 +1828,7 @@ def test_ensure_daily_note_missing_template_is_4_and_the_cli_creates_the_note(tm
     assert e.value.code == 4 and "daily note missing" in str(e.value) and "template is missing" in str(e.value)
     (vault / "Templates").mkdir()
     (vault / "Templates/Daily Note Template.md").write_text("## Notes\n")
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and daily_text(vault) == "## Notes\n\n- project-portfolio | [[Project - Example]] | status: active \u2192 paused | r | user\n"
 
 
@@ -1843,7 +1843,7 @@ def test_daily_note_appearing_between_plan_and_write_is_7(tmp_path, capsys, monk
         (vault / "Daily Notes" / f"{TODAY}.md").write_text("## Notes\n\n- typed by hand meanwhile\n")
         return original(changes)
     monkeypatch.setattr(pt, "write_changes", racing)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 7 and "appeared since the plan" in err
     assert daily_text(vault) == "## Notes\n\n- typed by hand meanwhile\n" and page_text(vault) == PAGE
 
@@ -2096,7 +2096,7 @@ def test_config_weekly_dir_outside_vault_via_symlink(tmp_path):
 # typed transitions: 11
 def test_transition_returns_a_plan_with_the_daily_note(tmp_path):
     vault, cfg = make_vault(tmp_path)
-    plan = pt.transition(load(cfg), "set-status", "Example", "paused", "r", "user", TODAY)
+    plan = pt.transition(load(cfg), "set-status", "Example", "paused", "r", "user", TODAY, revive_when="2027-01-15")
     assert isinstance(plan, pt.Plan) and plan.command == "set-status" and plan.daily.path == vault / "Daily Notes" / f"{TODAY}.md"
     assert plan.daily_lines[0].startswith("- project-portfolio | [[Project - Example]] | status: active \u2192 paused")
     assert page_text(vault) == PAGE   # planned, not written
@@ -2115,12 +2115,12 @@ def test_transition_enforces_by_vocabulary(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     c = load(cfg)
     for ok in ("user", "weekly", "triage", "user via weekly", "session:morning"):
-        pt.transition(c, "set-status", "Example", "paused", "r", ok, TODAY)
+        pt.transition(c, "set-status", "Example", "paused", "r", ok, TODAY, revive_when="2027-01-15")
     for bad in ("robot", "session:", "Session:x"):
         with pytest.raises(pc.PortfolioError) as e:
-            pt.transition(c, "set-status", "Example", "paused", "r", bad, TODAY)
+            pt.transition(c, "set-status", "Example", "paused", "r", bad, TODAY, revive_when="2027-01-15")
         assert e.value.code == 2 and "vocab.bys" in str(e.value)
-    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--by", "robot", capsys=capsys)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--by", "robot", capsys=capsys)
     assert rc == 2 and page_text(vault) == PAGE
 
 
@@ -2128,7 +2128,7 @@ def test_two_transitions_compose_on_one_working_set(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path, git=True)
     c = load(cfg)
     ws = pt.WorkingSet(c, TODAY)
-    pt.transition(c, "set-status", "Example", "paused", "first", "user", TODAY, ws)
+    pt.transition(c, "set-status", "Example", "paused", "first", "user", TODAY, ws, revive_when="2027-01-15")
     plan = pt.transition(c, "set-milestone", "Example", "ship", "second", "user", TODAY, ws)
     assert len(plan.changes) == 2 and len(plan.daily_lines) == 2 and plan.command == "set-status+set-milestone"
     pt.run_plan(c, plan, pc.validate_git_dir(c), apply=True)
@@ -2144,7 +2144,7 @@ def test_daily_note_without_the_heading_leaves_the_working_set_unchanged(tmp_pat
     c = load(cfg)
     ws = pt.WorkingSet(c, TODAY)
     with pytest.raises(pc.PortfolioError) as e:
-        pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, ws)
+        pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, ws, revive_when="2027-01-15")
     assert e.value.code == 4 and ws.daily_lines == [] and ws.texts == {} and ws.commands == []
 
 
@@ -2153,10 +2153,10 @@ def test_transition_validates_today_and_the_working_set_date(tmp_path):
     c = load(cfg)
     for bad in ("../../evil", "2026-13-01", "today"):
         with pytest.raises(pc.PortfolioError) as e:
-            pt.transition(c, "set-status", "Example", "paused", "r", "user", bad)
+            pt.transition(c, "set-status", "Example", "paused", "r", "user", bad, revive_when="2027-01-15")
         assert e.value.code == 2 and "real YYYY-MM-DD" in str(e.value)
     with pytest.raises(pc.PortfolioError) as e:
-        pt.transition(c, "set-status", "Example", "paused", "r", "user", "2026-12-02", pt.WorkingSet(c, TODAY))
+        pt.transition(c, "set-status", "Example", "paused", "r", "user", "2026-12-02", pt.WorkingSet(c, TODAY), revive_when="2027-01-15")
     assert e.value.code == 2 and "differs from the working set" in str(e.value)
 
 
@@ -2223,7 +2223,7 @@ def test_failed_transition_leaves_the_working_set_unchanged(tmp_path):
     vault, cfg = make_vault(tmp_path)
     c = load(cfg)
     ws = pt.WorkingSet(c, TODAY)
-    pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, ws)
+    pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, ws, revive_when="2027-01-15")
     with pytest.raises(pc.PortfolioError):
         pt.transition(c, "set-status", "Example", "running", "r", "user", TODAY, ws)
     assert len(ws.daily_lines) == 1 and "status: paused" in ws.texts[vault / "Notes/Projects/Project - Example.md"]
@@ -2232,7 +2232,7 @@ def test_failed_transition_leaves_the_working_set_unchanged(tmp_path):
 def test_run_plan_dry_run_prints_and_writes_nothing(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
     c = load(cfg)
-    pt.run_plan(c, pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY), None, apply=False)
+    pt.run_plan(c, pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, revive_when="2027-01-15"), None, apply=False)
     out = capsys.readouterr()
     assert "+status: paused" in out.out and "dry-run" in out.err and page_text(vault) == PAGE
 
@@ -2240,7 +2240,7 @@ def test_run_plan_dry_run_prints_and_writes_nothing(tmp_path, capsys):
 def test_run_plan_finds_the_daily_change_by_path_not_position(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path, git=True)
     c = load(cfg)
-    plan = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY)
+    plan = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, revive_when="2027-01-15")
     plan.changes.reverse()   # daily note first: the tag must still land on the daily line
     pt.run_plan(c, plan, pc.validate_git_dir(c), apply=True)
     assert "| tag pre-set-status-" in daily_text(vault) and "status: paused" in page_text(vault)
@@ -2249,9 +2249,9 @@ def test_run_plan_finds_the_daily_change_by_path_not_position(tmp_path, capsys):
 def test_run_plan_tags_even_when_the_same_line_already_sits_in_the_note(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path, git=True)
     c = load(cfg)
-    plan = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY)
+    plan = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, revive_when="2027-01-15")
     (vault / "Daily Notes" / f"{TODAY}.md").write_text(DAILY.replace("- [[Some note]] | a line the user wrote", plan.daily_lines[0]))
-    plan2 = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY)   # replanned on the new base
+    plan2 = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, revive_when="2027-01-15")   # replanned on the new base
     pt.run_plan(c, plan2, pc.validate_git_dir(c), apply=True)
     daily = daily_text(vault)
     assert daily.count(plan.daily_lines[0]) == 2 and daily.count("| tag pre-set-status-") == 1
@@ -2260,7 +2260,7 @@ def test_run_plan_tags_even_when_the_same_line_already_sits_in_the_note(tmp_path
 def test_run_plan_daily_change_missing_is_9_and_leaves_no_tag(tmp_path):
     vault, cfg = make_vault(tmp_path, git=True)
     c = load(cfg)
-    plan = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY)
+    plan = pt.transition(c, "set-status", "Example", "paused", "r", "user", TODAY, revive_when="2027-01-15")
     plan.changes = plan.changes[:1]
     with pytest.raises(pc.PortfolioError) as e:
         pt.run_plan(c, plan, pc.validate_git_dir(c), apply=True)
@@ -2279,7 +2279,7 @@ def test_plan_from_args_matches_transition(tmp_path):
 
 def test_cli_output_lines_are_unchanged_for_existing_users(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path, git=True)
-    rc, out, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    rc, out, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and "restore point: tag pre-set-status-" in err and err.rstrip().endswith("applied") and "+status: paused" in out
     rc, out, err = run(cfg, "set-status", "Example", "active", "--reason", "r", capsys=capsys)
     assert rc == 0 and err.startswith("dry-run: 2 file(s) would change")
