@@ -20,3 +20,4 @@ program_prefix = "Program - "
 statuses = ["active", "paused", "icebox", "completed", "archived"]
 areas = ["personal", "family", "work"]
 history_heading = "## Status history"
+inputs_heading = "## Inputs"

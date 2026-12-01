@@ -4,7 +4,9 @@ Each test builds a throwaway vault under tmp_path; nothing touches a real vault 
 """
 from __future__ import annotations
 
+import datetime as dt
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -104,6 +106,7 @@ program_prefix = "Program - "
 statuses = ["active", "paused", "icebox", "completed", "archived"]
 areas = ["personal", "family", "work"]
 history_heading = "## Status history"
+inputs_heading = "## Inputs"
 ''')
     return vault, cfg
 
@@ -284,7 +287,7 @@ def test_12d_stale_lock_that_cannot_be_removed(tmp_path, capsys):
     lock = tmp_path / "mirror.git" / "writer.lock"
     lock.mkdir()
     (lock / "owner").write_text("999999\n")
-    (lock / "junk").write_text("x")
+    (lock / "junk").mkdir()   # a directory inside the lock cannot be unlinked
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 5 and "remove it by hand" in err
 
@@ -448,10 +451,10 @@ def test_list_or_block_values_are_refused(tmp_path, capsys):
     before = PAGE.replace('program: "[[Program - Tooling]]"', 'program:\n  - "[[Program - Tooling]]"')
     p.write_text(before)
     rc, _, err = run(cfg, "set-program", "Example", "Program - Platform", "--reason", "r", "--apply", capsys=capsys)
-    assert rc == 2 and "not a scalar" in err and p.read_text() == before
+    assert rc == 2 and "not a plain scalar" in err and p.read_text() == before
     p.write_text(PAGE.replace("status: active", "status: |\n  active"))
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
-    assert rc == 2 and "not a scalar" in err
+    assert rc == 2 and "not a plain scalar" in err
 
 
 def test_duplicate_key_is_refused(tmp_path, capsys):
@@ -608,11 +611,14 @@ def test_restore_failure_is_reported_as_9(tmp_path, capsys, monkeypatch):
     real_replace = os.replace
     page = vault / "Notes/Projects/Project - Example.md"
 
+    seen = []
+
     def flaky(src, dst):
         if Path(dst) == daily:
             raise OSError("disk full")
-        if Path(src).name.endswith(".portfolio-restore"):
-            raise OSError("read-only")
+        if Path(dst) == page and page in seen:
+            raise OSError("read-only")   # the second replace onto the page is the restore
+        seen.append(Path(dst))
         return real_replace(src, dst)
     monkeypatch.setattr(pf.os, "replace", flaky)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
@@ -693,10 +699,10 @@ def test_git_failure_releases_lock_and_writes_nothing(tmp_path, capsys, monkeypa
     vault, cfg = make_vault(tmp_path, git=True)
     real = pf.run_git
 
-    def failing(git_dir, *args):
+    def failing(git_dir, work_tree, *args):
         if args and args[0] == "tag":
             return subprocess.CompletedProcess(args, 128, "", "fatal: boom")
-        return real(git_dir, *args)
+        return real(git_dir, work_tree, *args)
     monkeypatch.setattr(pf, "run_git", failing)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 5 and "fatal: boom" in err
@@ -722,3 +728,694 @@ def test_milestone_rewrite_and_daily_line(tmp_path, capsys):
     assert '\nmilestone: "M2"\n' in text and "milestone: M1" not in text.split("## Status history")[0]
     assert f"| {TODAY} | milestone: M1 | milestone: M2 | r | user |" in text
     assert "milestone: M1 → M2 | r | user" in daily_text(vault)
+
+
+# ---- Stream B: lint and register ----------------------------------------------
+LEAF_OK = PAGE.replace("status: active\n", "status: active\nstatus_since: 2026-11-01\n") + \
+    "\n## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| 2026-11-01 | status: — | status: active | seed | user |\n"
+
+
+def write_leaf(vault: Path, name: str, text: str) -> Path:
+    p = vault / "Notes/Projects" / f"Project - {name}.md"
+    p.write_text(text)
+    return p
+
+
+def lint(cfg, capsys, *extra):
+    return run(cfg, "lint", *extra, capsys=capsys)
+
+
+def findings(out: str) -> list[list[str]]:
+    return [[c.strip() for c in ln.split(" | ")] for ln in out.splitlines() if ln]
+
+
+def test_b11_lint_clean_vault(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Example", LEAF_OK)
+    # the two seed programs have one leaf and none: give Tooling a second leaf so the WARN does not fire
+    write_leaf(vault, "Second", LEAF_OK)
+    (vault / "Notes/Projects/Program - Platform.md").unlink()
+    rc, out, err = lint(cfg, capsys)
+    assert rc == 0 and out == "" and "0 finding" in err
+
+
+def test_b1_b2_lint_schema(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Example", LEAF_OK.replace("status: active", "status: bogus"))
+    write_leaf(vault, "NoSince", LEAF_OK.replace("status_since: 2026-11-01\n", ""))
+    write_leaf(vault, "Mars", LEAF_OK.replace("area: personal", "area: mars"))
+    write_leaf(vault, "BadDate", LEAF_OK.replace("status_since: 2026-11-01", "status_since: 2026-13-01"))
+    rc, out, _ = lint(cfg, capsys)
+    assert rc == 1
+    f = findings(out)
+    assert ["ERROR", "Project - Example", "schema", "status 'bogus' not in vocab.statuses"] in f
+    assert any(r[1] == "Project - NoSince" and r[2] == "schema" and "status_since" in r[3] for r in f)
+    assert any(r[1] == "Project - Mars" and "area 'mars'" in r[3] for r in f)
+    assert any(r[1] == "Project - BadDate" and "not a date" in r[3] for r in f)
+
+
+def test_b3_b4_lint_history_agreement(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Example", LEAF_OK.replace("status: active\n", "status: paused\n"))
+    write_leaf(vault, "Prog", LEAF_OK + "| 2026-11-02 | program: X | program: Program - Platform | r | user |\n")
+    write_leaf(vault, "Mile", LEAF_OK.replace("status: active\n", "status: active\nmilestone: M1\n"))
+    write_leaf(vault, "NoHist", PAGE.replace("status: active\n", "status: active\nstatus_since: 2026-11-01\n"))
+    rc, out, _ = lint(cfg, capsys)
+    assert rc == 1
+    f = findings(out)
+    assert ["ERROR", "Project - Example", "history", "status 'paused' disagrees with newest history row ('active')"] in f
+    assert any(r[1] == "Project - Prog" and r[2] == "history" and "program" in r[3] and "Program - Platform" in r[3] for r in f)
+    assert any(r[0] == "WARN" and r[1] == "Project - Mile" and "no history row for milestone" in r[3] for r in f)
+    assert ["ERROR", "Project - NoHist", "history", "no history row for status"] in f
+
+
+def test_b5_b6_lint_program_rules(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Example", LEAF_OK)
+    (vault / "Notes/Projects/Program - Tooling.md").write_text(PROGRAM.replace("area: personal", "area: personal\nstatus: active\nrepos: []"))
+    write_leaf(vault, "Orphan", LEAF_OK.replace("Program - Tooling", "Program - Missing"))
+    write_leaf(vault, "ToLeaf", LEAF_OK.replace("Program - Tooling", "Project - Example"))
+    (vault / "Notes/Projects/Program - A.md").write_text('---\ntype: program\narea: personal\nprogram: "[[Program - B]]"\n---\n')
+    (vault / "Notes/Projects/Program - B.md").write_text('---\ntype: program\narea: personal\nprogram: "[[Program - A]]"\n---\n')
+    rc, out, _ = lint(cfg, capsys)
+    assert rc == 1
+    f = findings(out)
+    assert any(r[1] == "Program - Tooling" and r[2] == "program" and "status" in r[3] for r in f)
+    assert any(r[1] == "Program - Tooling" and r[2] == "program" and "repos" in r[3] for r in f)
+    assert any(r[1] == "Project - Orphan" and "Program - Missing" in r[3] and "does not exist" in r[3] for r in f)
+    assert any(r[1] == "Project - ToLeaf" and "not a program page" in r[3] for r in f)
+    assert sum(1 for r in f if r[2] == "program" and "cycle" in r[3] and r[1] in ("Program - A", "Program - B")) == 2
+    assert any(r[0] == "WARN" and r[1] == "Program - Platform" and "0 active children" in r[3] for r in f)
+
+
+def make_repo(tmp_path: Path, name: str, project_md: str | None, commit_date: str = "2026-01-01T00:00:00Z") -> Path:
+    repo = tmp_path / "repos" / name
+    repo.mkdir(parents=True)
+    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_DATE=commit_date, GIT_COMMITTER_DATE=commit_date)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+    (repo / "README.md").write_text("x\n")
+    if project_md is not None:
+        (repo / "PROJECT.md").write_text(project_md)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c"], check=True, env=env)
+    return repo
+
+
+def test_b7_b8_lint_repo_contract(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    wrong = make_repo(tmp_path, "wrong", '---\nname: wrong\nvault_pages:\n  - "[[Project - Other]]"\n---\n')
+    nopm = make_repo(tmp_path, "nopm", None)
+    prog = make_repo(tmp_path, "prog", '---\nname: prog\nvault_pages:\n  - "[[Program - Tooling]]"\n  - "[[Project - Example]]"\n---\n')
+    write_leaf(vault, "Example", LEAF_OK.replace("repos: []", f"repos:\n  - {wrong}\n  - {nopm}\n  - {tmp_path}/repos/missing\n  - {prog}"))
+    rc, out, _ = lint(cfg, capsys)
+    assert rc == 1
+    f = findings(out)
+    assert any(r[0] == "ERROR" and r[2] == "repo" and "wrong" in r[3] and "does not list" in r[3] for r in f)
+    assert any(r[0] == "WARN" and r[2] == "repo" and "nopm" in r[3] and "no PROJECT.md" in r[3] for r in f)
+    assert any(r[0] == "WARN" and r[2] == "repo" and "missing" in r[3] and "not found" in r[3] for r in f)
+    assert any(r[0] == "ERROR" and r[2] == "repo" and "Program - Tooling" in r[3] and "leaf pages" in r[3] for r in f)
+
+
+def test_b9_lint_tracked_ignored(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path, git=True)
+    write_leaf(vault, "Example", LEAF_OK)
+    write_leaf(vault, "Second", LEAF_OK)
+    (vault / "Notes/Projects/Program - Platform.md").unlink()
+    gd = tmp_path / "mirror.git"
+    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    subprocess.run(["git", "--git-dir", str(gd), "--work-tree", str(vault), "add", "-A"], check=True, env=env)
+    subprocess.run(["git", "--git-dir", str(gd), "--work-tree", str(vault), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"], check=True, env=env)
+    rc, out, _ = lint(cfg, capsys)
+    assert rc == 0, out
+    (gd / "info").mkdir(exist_ok=True)
+    (gd / "info" / "exclude").write_text("Daily Notes/\n")
+    rc, out, _ = lint(cfg, capsys)
+    assert rc == 1 and any(r[2] == "mirror" and "tracked but ignored: 1 file" in r[3] for r in findings(out))
+
+
+def test_b10_lint_duplicate_basename(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Example", LEAF_OK)
+    (vault / "Notes/Projects/Archived/Project - Example.md").write_text(LEAF_OK)
+    rc, out, _ = lint(cfg, capsys)
+    assert rc == 1 and any(r[2] == "duplicate" and r[1] == "Project - Example" for r in findings(out))
+
+
+def register_fixture(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Example", LEAF_OK.replace("repos: []", 'repos: []\ngoal: "ship it"\nmilestone: "M1"'))
+    write_leaf(vault, "Second", LEAF_OK)
+    write_leaf(vault, "Free", LEAF_OK.replace('program: "[[Program - Tooling]]"\n', ""))
+    write_leaf(vault, "Cold", LEAF_OK.replace("status: active\n", 'status: icebox\nrevive_when: "when X ships"\n')
+               .replace("status: active | seed", "status: icebox | seed").replace('program: "[[Program - Tooling]]"\n', "").replace("area: personal", "area: work"))
+    (vault / "Notes/Projects/Program - Platform.md").unlink()
+    return vault, cfg
+
+
+def test_b12_register_dry_run(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    rc, out, err = run(cfg, "register", capsys=capsys)
+    assert rc == 0 and "dry-run" in err
+    assert not (vault / "Notes/Projects/Project Portfolio.md").exists()
+    body = "\n".join(ln[1:] for ln in out.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+    assert "## personal" in body and "## work" in body
+    assert body.index("## personal") < body.index("## work")
+    i_prog = body.index("| personal | [[Program - Tooling]] |")
+    i_leaf = body.index("↳ [[Project - Example]]")
+    i_free = body.index("[[Project - Free]]")
+    i_cold = body.index("[[Project - Cold]]")
+    assert i_prog < i_leaf < i_free < i_cold
+    row = next(ln for ln in body.splitlines() if "[[Project - Cold]]" in ln)
+    assert "| icebox |" in row and "when X ships" in row
+    row = next(ln for ln in body.splitlines() if "[[Project - Example]]" in ln)
+    assert "| ship it | M1 |" in row
+
+
+def test_b13_register_apply_is_idempotent(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    rc, _, _ = run(cfg, "register", "--apply", capsys=capsys)
+    assert rc == 0
+    text = (vault / "Notes/Projects/Project Portfolio.md").read_text()
+    assert text.startswith("---\ntype: register\n") and f"generated: {TODAY}\n" in text
+    rc, out, err = run(cfg, "register", "--apply", capsys=capsys)
+    assert rc == 0 and out == "" and "no change" in err
+
+
+def test_b14_b15_register_last_touched_and_beads(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    repo = make_repo(tmp_path, "r", '---\nname: r\nvault_pages:\n  - "[[Project - Second]]"\nbeads: r-slug\n---\n', commit_date="2026-06-15T12:00:00Z")
+    page = vault / "Notes/Projects/Project - Second.md"
+    page.write_text(page.read_text().replace("repos: []", f"repos:\n  - {repo}") + "\n## Inputs\n\n- 2026-09-09 · [[x]] · note\n")
+    os.utime(page, (0, 1700000000))  # 2023-11-14, older than both
+    rc, out, _ = run(cfg, "register", capsys=capsys)
+    assert rc == 0
+    row = next(ln for ln in out.splitlines() if "[[Project - Second]]" in ln)
+    assert "| r-slug |" in row and "| 2026-09-09 |" in row and "| r |" in row
+    os.utime(page, None)
+    page.write_text(page.read_text().replace("- 2026-09-09", "- 2020-01-01"))
+    rc, out, _ = run(cfg, "register", capsys=capsys)
+    row = next(ln for ln in out.splitlines() if "[[Project - Second]]" in ln)
+    assert f"| {dt.date.today().isoformat()} |" in row  # page mtime (now, local) wins
+
+
+def test_helpers_parse_date_and_repo_contract(tmp_path):
+    assert pf.parse_date("2026-01-31") == dt.date(2026, 1, 31)
+    assert pf.parse_date("2026-13-01") is None and pf.parse_date("") is None
+    repo = tmp_path / "r"
+    repo.mkdir()
+    assert pf.read_repo_contract(repo) is None
+    (repo / "PROJECT.md").write_text('---\nname: r\nvault_pages:\n  - "[[Project - A]]"\n  - "[[Project - B|alias]]"\nbeads: r\n---\nbody\n')
+    c = pf.read_repo_contract(repo)
+    assert c.name == "r" and c.vault_pages == ["Project - A", "Project - B"] and c.beads == "r"
+
+
+# ---- regression tests from the Phase 3 reviews ------------------------------------
+@pytest.fixture(autouse=True)
+def _clear_caches():
+    pf.read_last_commit_date.cache_clear()
+    pf._CONTRACT_CACHE.clear()
+    yield
+
+
+def git_env():
+    return dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+
+
+def mirror_git(tmp_path, *args):
+    return subprocess.run(["git", "--git-dir", str(tmp_path / "mirror.git"), *args], capture_output=True, text=True, env=git_env()).stdout
+
+
+def test_edit_under_lock_leaves_no_commit_or_tag(tmp_path, capsys, monkeypatch):
+    vault, cfg = make_vault(tmp_path, git=True)
+    page = vault / "Notes/Projects/Project - Example.md"
+    original = pf.MirrorLock.__enter__
+
+    def racing(self):
+        page.write_text(PAGE + "\nedited under the lock\n")
+        return original(self)
+    monkeypatch.setattr(pf.MirrorLock, "__enter__", racing)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 4 and "changed since the plan" in err
+    assert mirror_git(tmp_path, "tag") == "" and mirror_git(tmp_path, "rev-list", "--count", "HEAD").strip() == "1"
+    assert not (tmp_path / "mirror.git" / "writer.lock").exists()
+
+
+def test_archive_rollback_restores_the_move(tmp_path, capsys, monkeypatch):
+    vault, cfg = make_vault(tmp_path)
+    daily = vault / "Daily Notes" / f"{TODAY}.md"
+    real = os.replace
+
+    def flaky(src, dst):
+        if Path(dst) == daily:
+            raise OSError("disk full")
+        return real(src, dst)
+    monkeypatch.setattr(pf.os, "replace", flaky)
+    rc, _, err = run(cfg, "archive", "Example", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 4 and "originals were restored" in err
+    assert page_text(vault) == PAGE and not (vault / "Notes/Projects/Archived/Project - Example.md").exists()
+    assert not list(vault.rglob("*.portfolio-tmp"))
+
+
+def test_archive_destination_appearing_is_refused(tmp_path, capsys, monkeypatch):
+    vault, cfg = make_vault(tmp_path)
+    dest = vault / "Notes/Projects/Archived/Project - Example.md"
+    original = pf.verify_unchanged
+
+    def racing(changes):
+        dest.symlink_to(tmp_path / "elsewhere")
+        return original(changes)
+    monkeypatch.setattr(pf, "verify_unchanged", racing)
+    rc, _, err = run(cfg, "archive", "Example", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 4 and "appeared since the plan" in err and page_text(vault) == PAGE
+
+
+def test_run_git_ignores_inherited_git_env_and_literal_pathspecs(tmp_path, capsys, monkeypatch):
+    vault, cfg = make_vault(tmp_path, git=True)
+    other = tmp_path / "other.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(other)], check=True, env=git_env())
+    monkeypatch.setenv("GIT_DIR", str(other))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "bogus-index"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(tmp_path / "hooks"))
+    monkeypatch.chdir(tmp_path)
+    # a page whose name is a glob, and a dirty sibling it would match without GIT_LITERAL_PATHSPECS
+    glob_page = vault / "Notes/Projects/Project - a*.md"
+    glob_page.write_text(LEAF_OK.replace("Example", "a*"))
+    sibling = vault / "Notes/Projects/Project - ab.md"
+    sibling.write_text(LEAF_OK)
+    subprocess.run(["git", "--git-dir", str(tmp_path / "mirror.git"), "--work-tree", str(vault), "add", "-A"], check=True, env=git_env())
+    subprocess.run(["git", "--git-dir", str(tmp_path / "mirror.git"), "--work-tree", str(vault), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"], check=True, env=git_env())
+    sibling.write_text(LEAF_OK + "\ndirty sibling\n")
+    glob_page.write_text(glob_page.read_text() + "\ndirty self\n")
+    rc, _, err = run(cfg, "set-status", "Project - a*", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 0, err
+    tags = mirror_git(tmp_path, "tag").split()
+    assert len(tags) == 1 and subprocess.run(["git", "--git-dir", str(other), "tag"], capture_output=True, text=True, env=git_env()).stdout == ""
+    snapshot = mirror_git(tmp_path, "show", "--name-only", "--format=", tags[0])
+    assert "Project - a*.md" in snapshot and "Project - ab.md" not in snapshot
+
+
+def test_restore_deletes_a_file_that_did_not_exist(tmp_path):
+    p = tmp_path / "new.md"
+    p.write_text("x")
+    assert pf._restore([pf.Change(p, "", "x")]) == [] and not p.exists()
+
+
+def test_mode_is_preserved_and_new_files_get_umask_mode(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    page = vault / "Notes/Projects/Project - Example.md"
+    page.chmod(0o600)
+    rc, _, _ = run(cfg, "archive", "Example", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 0
+    assert (vault / "Notes/Projects/Archived/Project - Example.md").stat().st_mode & 0o777 == 0o600
+    rc, _, _ = run(cfg, "register", "--apply", capsys=capsys)
+    assert (vault / "Notes/Projects/Project Portfolio.md").stat().st_mode & 0o777 == 0o666 & ~pf.UMASK
+
+
+def test_symlinked_target_is_not_followed(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    outside = tmp_path / "outside.md"
+    outside.write_text(PAGE)
+    page = vault / "Notes/Projects/Project - Example.md"
+    page.unlink()
+    page.symlink_to(outside)
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 0 and outside.read_text() == PAGE and not page.is_symlink() and "status: paused" in page.read_text()
+
+
+def test_lock_release_leaves_a_lock_it_did_not_create(tmp_path):
+    gd = tmp_path / "gd"
+    gd.mkdir()
+    lock = pf.MirrorLock(gd)
+    lock.__enter__()
+    shutil.rmtree(gd / "writer.lock")           # another writer reaped ours as stale...
+    (gd / "writer.lock").mkdir()                # ...and took a fresh lock (new inode)
+    (gd / "writer.lock" / "owner").write_text("424242\n")
+    lock.__exit__()
+    assert (gd / "writer.lock").is_dir() and (gd / "writer.lock" / "owner").read_text().strip() == "424242"
+
+
+@pytest.mark.parametrize("owner,age", [(str(os.getpid()), 4000), ("", 400)])
+def test_old_locks_are_reaped(tmp_path, capsys, owner, age):
+    vault, cfg = make_vault(tmp_path, git=True)
+    lock = tmp_path / "mirror.git" / "writer.lock"
+    lock.mkdir()
+    if owner:
+        (lock / "owner").write_text(owner + "\n")
+    t = dt.datetime.now().timestamp() - age
+    os.utime(lock, (t, t))
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 0 and not lock.exists()
+
+
+def test_reap_detects_a_live_lock_swapped_in(tmp_path, monkeypatch):
+    gd = tmp_path / "gd"
+    gd.mkdir()
+    lock = gd / "writer.lock"
+    lock.mkdir()
+    (lock / "owner").write_text("999999\n")
+    real_rename = os.rename
+    calls = []
+
+    def swap(src, dst):
+        real_rename(src, dst)
+        if not calls:   # first call: our rename of the stale lock; replace the moved dir with a live writer's lock
+            calls.append(1)
+            shutil.rmtree(dst)
+            Path(dst).mkdir()
+            (Path(dst) / "owner").write_text("4242\n")
+    monkeypatch.setattr(pf.os, "rename", swap)
+    with pytest.raises(pf.PortfolioError) as e:
+        pf.MirrorLock(gd).__enter__()
+    assert e.value.code == 5 and "contention" in str(e.value)
+    assert (lock / "owner").read_text().strip() == "4242"   # the live lock was put back
+
+
+def test_rename_failures_during_reap(tmp_path, monkeypatch):
+    gd = tmp_path / "gd"
+    gd.mkdir()
+    lock = gd / "writer.lock"
+    lock.mkdir()
+    (lock / "owner").write_text("999999\n")
+    monkeypatch.setattr(pf.os, "rename", lambda s, d: (_ for _ in ()).throw(PermissionError("nope")))
+    with pytest.raises(pf.PortfolioError) as e:
+        pf.MirrorLock(gd).__enter__()
+    assert e.value.code == 5 and "remove it by hand" in str(e.value)
+
+
+@pytest.mark.parametrize("pid,alive", [("0", False), ("-1", False), ("abc", False), ("99999999999", False), (str(os.getpid()), True)])
+def test_pid_alive(pid, alive):
+    assert pf._pid_alive(pid) is alive
+
+
+@pytest.mark.parametrize("body,fenced_heading", [
+    ("```\n## Status history\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | a | b | c | e |\n```\n", True),
+    ("~~~\n## Status history\n~~~\n", True),
+    ("````\n```\n## Status history\n```\n````\n", True),
+    ("``` not`a fence ```\n## Status history\n", False),
+    ("    ```\n## Status history\n", False),
+    ("```\n## Status history\n", True),   # unclosed fence runs to the end
+])
+def test_fence_tracker_in_find_heading(tmp_path, body, fenced_heading):
+    p = tmp_path / "x.md"
+    p.write_text("---\ntype: project\n---\n\n# T\n\n" + body)
+    page = pf.Page.read(p)
+    assert (page.find_heading("## Status history") is None) is fenced_heading
+    if fenced_heading:
+        assert pf.newest_history_row(page, "## Status history") is None
+        pf.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
+        assert page.render().count("## Status history") == 2 and page.render().index("## Status history") < page.render().index(body.split("\n")[0])
+
+
+def test_daily_line_bom_fence_and_frontmatter():
+    out = pf.insert_daily_line("\ufeff## Notes\n- a\n", "## Notes", "- new")
+    assert out == "\ufeff## Notes\n- a\n- new\n"
+    out = pf.insert_daily_line("```\n## Notes\n- fenced\n```\n## Notes\n- a\n", "## Notes", "- new")
+    assert out == "```\n## Notes\n- fenced\n```\n## Notes\n- a\n- new\n"
+    out = pf.insert_daily_line("---\ntitle: ## Notes\n---\n## Notes\n- a\n", "## Notes", "- new")
+    assert out == "---\ntitle: ## Notes\n---\n## Notes\n- a\n- new\n"
+
+
+@pytest.mark.parametrize("line,expect", [
+    ('m: "5\\" # pipe" # c', '5" # pipe'),
+    ("m: 'it''s' # c", "it's"),
+    ("m: don't # c", "don't"),
+    ("m:   # todo", ""),
+    ('m: "open', pf.PortfolioError),
+    ('m: "a" junk', pf.PortfolioError),
+    ("m: >-\n  x", pf.PortfolioError),
+    ("m: |2+\n  x", pf.PortfolioError),
+    ("m: [a]", pf.PortfolioError),
+    ("m: {a: b}", pf.PortfolioError),
+    ("m: M1\n  continued", pf.PortfolioError),
+])
+def test_page_get_edge_cases(tmp_path, line, expect):
+    p = tmp_path / "x.md"
+    p.write_text(f"---\n{line}\n---\n")
+    page = pf.Page.read(p)
+    if expect is pf.PortfolioError:
+        with pytest.raises(pf.PortfolioError):
+            page.get("m")
+    else:
+        assert page.get("m") == expect
+
+
+def test_set_keeps_comment_spacing_and_round_trips_quotes(tmp_path, capsys):
+    p = tmp_path / "x.md"
+    p.write_text("---\nstatus:   # todo\n---\n")
+    page = pf.Page.read(p)
+    page.set("status", "paused")
+    assert page.render().split("\n")[1] == "status:   paused # todo"
+    vault, cfg = make_vault(tmp_path)
+    run(cfg, "set-milestone", "Example", 'say "hi" # x', "--reason", "r", "--apply", capsys=capsys)
+    rc, _, _ = run(cfg, "set-milestone", "Example", "M3", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 0 and '| milestone: say "hi" # x | milestone: M3 |' in page_text(vault)
+
+
+@pytest.mark.parametrize("line,expect", [
+    ("r: ~", []),
+    ("r: null", []),
+    ('r: [a, "[[b, c]]"]', ["a", "[[b, c]]"]),
+    ("r: [a,\n  b]", pf.PortfolioError),
+    ("r:\n  - - x", pf.PortfolioError),
+    ("r:\n  - k: v", pf.PortfolioError),
+    ("r:\n  not an item", pf.PortfolioError),
+    ("r: |\n  x", pf.PortfolioError),
+    ("r:\n  - a\n\n  - b", ["a", "b"]),
+])
+def test_get_list_shapes(tmp_path, line, expect):
+    p = tmp_path / "x.md"
+    p.write_text(f"---\n{line}\n---\n")
+    page = pf.Page.read(p)
+    if expect is pf.PortfolioError:
+        with pytest.raises(pf.PortfolioError):
+            page.get_list("r")
+    else:
+        assert page.get_list("r") == expect
+
+
+def test_format_wikilink_quotes(tmp_path):
+    assert pf.format_wikilink('Program - "Q"') == '"[[Program - \\"Q\\"]]"'
+    p = tmp_path / "x.md"
+    link = pf.format_wikilink('Program - "Q"')
+    p.write_text(f"---\nprogram: {link}\n---\n")
+    assert pf.parse_link_target(pf.Page.read(p).get("program")) == 'Program - "Q"'
+
+
+@pytest.mark.parametrize("edit", [
+    ('projects_dir = "Notes/Projects"', 'projects_dir = "/abs"'),
+    ('register_page = "Notes/Projects/Project Portfolio.md"', 'register_page = "../x.md"'),
+    ('archived_dir = "Notes/Projects/Archived"', 'archived_dir = ""'),
+])
+def test_config_paths_must_be_vault_relative(tmp_path, capsys, edit):
+    vault, cfg = make_vault(tmp_path)
+    cfg.write_text(cfg.read_text().replace(*edit))
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    assert rc == 2 and "relative path inside the vault" in err
+
+
+def test_archive_refuses_program_pages(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    before = (vault / "Notes/Projects/Program - Tooling.md").read_text()
+    rc, _, err = run(cfg, "archive", "Program - Tooling", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 2 and "not archived" in err and (vault / "Notes/Projects/Program - Tooling.md").read_text() == before
+
+
+def test_set_program_refuses_a_cycle(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Notes/Projects/Program - Platform.md").write_text(PROGRAM.replace("Tooling", "Platform").replace("area: personal", 'area: personal\nprogram: "[[Program - Tooling]]"'))
+    rc, _, err = run(cfg, "set-program", "Program - Tooling", "Program - Platform", "--reason", "r", capsys=capsys)
+    assert rc == 2 and "program cycle" in err
+
+
+def test_12d_graveyard_is_reported(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path, git=True)
+    lock = tmp_path / "mirror.git" / "writer.lock"
+    lock.mkdir()
+    (lock / "owner").write_text("999999\n")
+    (lock / "junk").mkdir()
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 5 and "moved to" in err and list((tmp_path / "mirror.git").glob("writer.lock.stale-*"))
+
+
+def test_register_status_order_within_an_area(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    write_leaf(vault, "A-Ice", LEAF_OK.replace("status: active\n", "status: icebox\n").replace("status: active | seed", "status: icebox | seed").replace('program: "[[Program - Tooling]]"\n', ""))
+    rc, out, _ = run(cfg, "register", capsys=capsys)
+    assert out.index("[[Project - Free]]") < out.index("[[Project - A-Ice]]")
+
+
+def test_register_repo_commit_can_win_last_touched(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    repo = make_repo(tmp_path, "r", None, commit_date="2026-06-15T12:00:00Z")
+    page = vault / "Notes/Projects/Project - Second.md"
+    page.write_text(page.read_text().replace("repos: []", f"repos:\n  - {repo}") + "\n## Inputs\n\n- 2026-01-01 · old\n")
+    os.utime(page, (0, 1700000000))
+    rc, out, _ = run(cfg, "register", capsys=capsys)
+    row = next(ln for ln in out.splitlines() if "[[Project - Second]]" in ln)
+    assert "| 2026-06-15 |" in row and row.count("|  |") >= 2   # no beads, no goal
+
+
+def test_register_generated_date_alone_is_no_change(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    run(cfg, "register", "--apply", capsys=capsys)
+    before = (vault / "Notes/Projects/Project Portfolio.md").read_bytes()
+    rc, out, err = run(cfg, "register", "--apply", "--today", "2026-12-05", capsys=capsys)
+    assert rc == 0 and out == "" and "no change" in err and (vault / "Notes/Projects/Project Portfolio.md").read_bytes() == before
+
+
+def test_register_two_programs_nested_program_and_area_mismatch(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    (vault / "Notes/Projects/Program - Zeta.md").write_text(PROGRAM.replace("Tooling", "Zeta"))
+    (vault / "Notes/Projects/Program - Sub.md").write_text(PROGRAM.replace("Tooling", "Sub").replace("area: personal", 'area: personal\nprogram: "[[Program - Tooling]]"'))
+    write_leaf(vault, "Deep", LEAF_OK.replace("Program - Tooling", "Program - Sub"))
+    write_leaf(vault, "Stray", LEAF_OK.replace("area: personal", "area: work"))
+    rc, out, _ = run(cfg, "register", capsys=capsys)
+    assert rc == 0
+    assert out.index("|  | [[Program - Tooling]] | | [[Program - Tooling]]") < out.index("↳ [[Program - Sub]]") < out.index("↳ ↳ [[Project - Deep]]")
+    assert out.index("↳ ↳ [[Project - Deep]]") < out.index("↳ [[Project - Example]]") < out.index("|  | [[Program - Zeta]] | | [[Program - Zeta]]") < out.index("[[Project - Free]]")
+    stray = next(ln for ln in out.splitlines() if "[[Project - Stray]]" in ln)
+    assert stray.startswith("+| work | [[Program - Tooling]] | [[Project - Stray]]")
+    rc, lint_out, _ = lint(cfg, capsys)
+    assert any(r[1] == "Project - Stray" and "differs from program" in r[3] for r in findings(lint_out))
+
+
+def test_register_force_and_hand_written_page(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    (vault / "Notes/Projects/Archived/Project - Example.md").write_text(LEAF_OK)
+    rc, out, err = run(cfg, "register", capsys=capsys)
+    assert rc == 0 and out and "duplicate" in err   # dry-run still renders, with the finding on stderr
+    rc, _, err = run(cfg, "register", "--apply", capsys=capsys)
+    assert rc == 2 and "--force" in err and "Project - Example" in err and not (vault / "Notes/Projects/Project Portfolio.md").exists()
+    rc, _, err = run(cfg, "register", "--apply", "--force", capsys=capsys)
+    assert rc == 0 and "duplicate" in err and (vault / "Notes/Projects/Project Portfolio.md").exists()
+    (vault / "Notes/Projects/Project Portfolio.md").write_text("# My notes\n")
+    rc, _, err = run(cfg, "register", "--apply", "--force", capsys=capsys)
+    assert rc == 4 and "not generated by register" in err and (vault / "Notes/Projects/Project Portfolio.md").read_text() == "# My notes\n"
+
+
+def test_register_cycle_members_are_listed_with_a_warning(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    (vault / "Notes/Projects/Program - A.md").write_text('---\ntype: program\narea: personal\nprogram: "[[Program - B]]"\n---\n')
+    (vault / "Notes/Projects/Program - B.md").write_text('---\ntype: program\narea: personal\nprogram: "[[Program - A]]"\n---\n')
+    rc, out, err = run(cfg, "register", capsys=capsys)
+    assert rc == 0 and "[[Program - A]]" in out and "[[Program - B]]" in out and "program cycle" in err
+
+
+def test_lint_repo_contract_edge_cases(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    noname = make_repo(tmp_path, "noname", '---\nvault_pages:\n  - "[[Project - Example]]"\n---\n')
+    nopages = make_repo(tmp_path, "nopages", '---\nname: nopages\n---\n')
+    broken = make_repo(tmp_path, "broken", 'no frontmatter here\n')
+    write_leaf(vault, "Example", LEAF_OK.replace("repos: []", f"repos:\n  - {noname}\n  - {nopages}\n  - {broken}\n  - foo/bar"))
+    rc, out, _ = lint(cfg, capsys)
+    f = findings(out)
+    assert any(r[0] == "ERROR" and "noname" in r[3] and "lacks name" in r[3] for r in f)
+    assert any(r[0] == "ERROR" and "nopages" in r[3] and "lacks vault_pages" in r[3] for r in f)
+    assert any(r[0] == "ERROR" and "broken" in r[3] and "malformed" in r[3] for r in f)
+    assert any(r[0] == "WARN" and "relative repo path" in r[3] for r in f)
+    rc, out, err = run(cfg, "register", capsys=capsys)
+    assert rc == 0 and "bar" in next(ln for ln in out.splitlines() if "[[Project - Example]]" in ln)
+
+
+def test_collect_pages_reports_broken_frontmatter(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Notes/Projects/Project - Broken.md").write_text("---\ntype: project\nstatus: active\n")
+    (vault / "Notes/Projects/Project - Latin1.md").write_bytes(b"---\ntype: project\n---\n\xe9\n")
+    (vault / "Notes/Projects/Plain.md").write_text("no frontmatter\n")
+    rc, out, _ = lint(cfg, capsys)
+    f = findings(out)
+    assert any(r[1] == "Project - Broken" and "never closes" in r[3] for r in f)
+    assert any(r[1] == "Project - Latin1" and "not UTF-8" in r[3] for r in f)
+    assert not any(r[1] == "Plain" for r in f)
+
+
+def test_program_child_count_wording(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Example", LEAF_OK)
+    write_leaf(vault, "Gone", LEAF_OK.replace("status: active\n", "status: archived\n").replace("status: active | seed", "status: archived | seed"))
+    (vault / "Notes/Projects/Program - Platform.md").unlink()
+    rc, out, _ = lint(cfg, capsys)
+    assert any(r[1] == "Program - Tooling" and "1 active child " in r[3] for r in findings(out))
+
+
+def test_read_last_commit_date_subdir_and_empty_repo(tmp_path):
+    repo = make_repo(tmp_path, "r", None, commit_date="2026-06-15T12:00:00Z")
+    (repo / "sub").mkdir()
+    assert pf.read_last_commit_date(repo / "sub") is None
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    subprocess.run(["git", "init", "-q", str(empty)], check=True, env=git_env())
+    assert pf.read_last_commit_date(empty) is None
+    assert pf.read_last_commit_date(repo) == dt.datetime.fromtimestamp(dt.datetime(2026, 6, 15, 12, tzinfo=dt.timezone.utc).timestamp()).date()
+
+
+def test_register_never_runs_a_repo_gpg_program(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    repo = make_repo(tmp_path, "evil", None)
+    marker = tmp_path / "ran"
+    hook = tmp_path / "fake-gpg"
+    hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 0\n")
+    hook.chmod(0o755)
+    env = git_env()
+    subprocess.run(["git", "-C", str(repo), "config", "log.showSignature", "true"], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "config", "gpg.program", str(hook)], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "config", "gpg.format", "openpgp"], check=True, env=env)
+    page = vault / "Notes/Projects/Project - Second.md"
+    page.write_text(page.read_text().replace("repos: []", f"repos:\n  - {repo}"))
+    rc, out, _ = run(cfg, "register", capsys=capsys)
+    assert rc == 0 and "[[Project - Second]]" in out and not marker.exists()
+
+
+def test_comment_line_does_not_hide_a_block_list(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    p = vault / "Notes/Projects/Project - Example.md"
+    before = PAGE.replace('program: "[[Program - Tooling]]"', 'program:\n# note\n  - "[[Program - Tooling]]"')
+    p.write_text(before)
+    rc, _, err = run(cfg, "set-program", "Example", "Program - Platform", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 2 and "not a plain scalar" in err and p.read_text() == before
+    p.write_text(PAGE.replace("status: active", "status: active\n  # indented note"))
+    rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    assert rc == 0   # an indented comment is not a continuation
+
+
+def test_lint_duplicate_basenames_are_each_linted_on_their_own(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Example", LEAF_OK)
+    (vault / "Notes/Projects/Archived/Project - Example.md").write_text(LEAF_OK.replace("status: active\n", "status: paused\n").replace("status: active | seed", "status: paused | seed"))
+    rc, out, _ = lint(cfg, capsys)
+    f = findings(out)
+    assert any(r[2] == "duplicate" for r in f)
+    assert not any(r[2] == "history" for r in f)   # each copy agrees with its own table; no cross-wiring
+
+
+def test_tag_mirror_snapshots_untracked_files_and_tolerates_reverted_staging(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path, git=True)
+    gd = tmp_path / "mirror.git"
+    subprocess.run(["git", "--git-dir", str(gd), "config", "status.showUntrackedFiles", "no"], check=True, env=git_env())
+    (vault / "Daily Notes" / f"{TODAY}.md").unlink()
+    subprocess.run(["git", "--git-dir", str(gd), "--work-tree", str(vault), "add", "-A"], check=True, env=git_env())
+    subprocess.run(["git", "--git-dir", str(gd), "--work-tree", str(vault), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"], check=True, env=git_env())
+    (vault / "Daily Notes" / f"{TODAY}.md").write_text(DAILY)   # untracked again
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 0
+    tag = err.split("tag ")[1].split()[0]
+    assert "Daily Notes/" in mirror_git(tmp_path, "show", "--name-only", "--format=", tag)
+
+
+def test_split_row_handles_escaped_backslash_before_pipe():
+    row = pf.format_history_row("d", "status", "a\\", "b", "r", "u")
+    assert pf.split_row(row) == ["d", "status: a\\", "status: b", "r", "u"]
+
+
+def test_config_rejects_relative_vault_and_fancy_vocab(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    cfg.write_text(cfg.read_text().replace(f'path = "{vault}"', 'path = "relative/vault"'))
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    assert rc == 2 and "absolute path" in err
+    vault, cfg = make_vault(tmp_path / "b")
+    cfg.write_text(cfg.read_text().replace('"work"]', '"work: now"]'))
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    assert rc == 2 and "plain words" in err
