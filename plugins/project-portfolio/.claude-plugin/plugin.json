@@ -1,0 +1,18 @@
+{
+  "name": "project-portfolio",
+  "description": "Scripted state transitions for a project portfolio kept as Markdown pages: status, milestone, program and area changes that leave a frontmatter key, a history row and a daily-note line, dry-run by default with a restore tag on the vault's git mirror.",
+  "author": {
+    "name": "Mayank"
+  },
+  "license": "MIT",
+  "keywords": [
+    "projects",
+    "portfolio",
+    "obsidian",
+    "frontmatter",
+    "audit-log",
+    "status",
+    "milestones",
+    "dry-run"
+  ]
+}

@@ -20,3 +20,4 @@ __pycache__/
 
 # Design docs and plans: a separate private repository checked out here
 docs/
+.coverage

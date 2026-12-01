@@ -1,0 +1,22 @@
+# project-portfolio: per-user configuration. Copy to ~/.mstack/project-portfolio/config.toml
+# and fill in the values for your vault. Every key is required; a missing one stops the command.
+
+[vault]
+path = "/absolute/path/to/your/vault"
+# Git dir of the vault mirror used for restore points (tagged pre-<command>-<stamp> before --apply).
+# Leave empty to write without a restore point.
+git_dir = ""
+projects_dir = "Notes/Projects"
+archived_dir = "Notes/Projects/Archived"
+daily_notes_dir = "Daily Notes"
+daily_notes_heading = "## Notes"
+register_page = "Notes/Projects/Project Portfolio.md"
+
+[pages]
+project_prefix = "Project - "
+program_prefix = "Program - "
+
+[vocab]
+statuses = ["active", "paused", "icebox", "completed", "archived"]
+areas = ["personal", "family", "work"]
+history_heading = "## Status history"
