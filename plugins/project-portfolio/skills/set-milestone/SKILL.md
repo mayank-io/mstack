@@ -1,0 +1,54 @@
+---
+name: set-milestone
+description: "Change a project page's current milestone through the portfolio script. Use when the user says \"X is on M2 now\", \"M1 shipped, move X to M2\", \"rename X's milestone\", \"set the milestone of X\". Not for creating milestone docs or plans."
+argument-hint: "<page> <milestone> because <reason>"
+---
+
+# Set Milestone
+
+Change the `milestone` key of one project page. The script quotes the value for YAML, prepends a history row (`milestone: M1 → M2`) and adds the daily-note line.
+
+Every vault-specific value comes from `~/.mstack/project-portfolio/config.toml`. If the script exits 2 with `config not found`, run `ccimprove:setup-config` (it seeds the file from the plugin's `config-defaults/`), then have the user fill in `vault.path` and, if they keep a git mirror, `vault.git_dir`. Do not guess paths.
+
+## Input
+
+`$ARGUMENTS`: the page, the new milestone name, the reason. Example: `"Example App" "M2 corpus" because M1 shipped last week`.
+
+## Steps
+
+1. Dry-run and show the user the diff:
+
+   ```bash
+   python3 "${CLAUDE_PLUGIN_ROOT:?CLAUDE_PLUGIN_ROOT unset}/scripts/portfolio.py" set-milestone "<page>" "<milestone>" --reason "<reason>"
+   ```
+
+2. If the diff is what the user meant, apply:
+
+   ```bash
+   python3 "${CLAUDE_PLUGIN_ROOT:?CLAUDE_PLUGIN_ROOT unset}/scripts/portfolio.py" set-milestone "<page>" "<milestone>" --reason "<reason>" --apply
+   ```
+
+3. Report one line: the page, old → new value, the restore tag the script printed (`restore point: tag pre-set-milestone-<stamp>`) or `no mirror tag` when none is configured, and that the daily line went into today's note under the configured heading.
+
+The value is stripped of surrounding spaces; an identical value exits 3. Program pages carry no milestone (exit 2): the milestone belongs on the leaf project.
+
+## Exit codes
+
+| Code | Meaning | What to do |
+|---|---|---|
+| 0 | done, or the dry-run diff was printed | report it |
+| 2 | bad argument, config, page or value; nothing written | quote the message: it names the key, page or value |
+| 3 | the value is already set and the history row agrees | say so; nothing to do. When the key is right but the history has no row or disagrees, the same command records the row instead (reason suffixed `(recorded; value unchanged)`), which is how lint findings on pre-script pages are repaired |
+| 4 | a file changed mid-run, the write failed and was rolled back, the daily note is missing, or a config or permissions problem | `changed since the plan` or `originals were restored`: re-run once. `daily note missing` or `no '<heading>' block`: create today's daily note by the vault's convention, then re-run. Anything else (vault path, permissions): report it |
+| 5 | the mirror is locked, or git failed before any write | a message ending `try again` or `try again in a minute` (another writer holds the mirror lock): wait a minute, re-run once. A message ending `by hand`: do what it says; it names the lock directory. Any other git message (not a git dir, git missing, tag/commit failed): git or the config is broken; report, do not retry |
+| 9 | unexpected failure, or a rollback that could not complete | if the message names files that could not be restored, restore them from the `restore point` tag the run printed before anything else; otherwise paste the traceback |
+
+## Rules
+
+- **Never edit the frontmatter, the history table or the daily-note line by hand**, not even to tidy up after the script. The script is the only writer of those three records; `project-portfolio:lint` checks they agree. When they disagree, re-running the `set-*` command with the intended value records the missing row (see exit 3).
+- **Dry-run first, read the diff, then `--apply`.** The dry-run shows the two files that will change (the page, and today's daily note).
+- With a mirror configured, `--apply` first commits any uncommitted edits to those pages on the mirror and tags it `pre-<command>-<stamp>`; that tag is the undo.
+- `--reason` is the audit record: the user's own words or a one-line why, never empty.
+- `--by` is `user` when the user asked, the name of the job that proposed it (for example `weekly`), or `session:<name>` when a coding session proposes it and the user approves.
+
+Full contract, including every exit code: the plugin README.

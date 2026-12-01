@@ -1,0 +1,878 @@
+"""Core of the project-portfolio plugin: config, frontmatter pages, history table, daily note, mirror lock, git and the all-or-none writer.
+
+Shared by the CLI (``portfolio.py``) and the reports (``portfolio_report.py``). No argument parsing or dispatch lives here.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_CONFIG = Path.home() / ".mstack" / "project-portfolio" / "config.toml"
+REQUIRED_KEYS = {
+    "vault": ["path", "git_dir", "projects_dir", "archived_dir", "daily_notes_dir",
+              "daily_notes_heading", "register_page"],
+    "pages": ["project_prefix", "program_prefix"],
+    "vocab": ["statuses", "areas", "history_heading", "inputs_heading"],
+}
+PAGE_TYPES = ("project", "program")
+UMASK = os.umask(0)
+os.umask(UMASK)   # read the process umask once; mkstemp creates 0600 files, new pages should match touch(1)
+BOM = "﻿"
+
+
+class PortfolioError(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class NoFrontmatter(PortfolioError):
+    """The file does not start with a frontmatter block, so it is not a portfolio page."""
+
+
+def escape_cell(s: str) -> str:
+    """Escape a value for a Markdown table cell: backslashes first, then pipes."""
+    return s.replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+# ---------------------------------------------------------------- config ----
+@dataclass
+class Config:
+    vault: Path
+    git_dir: str
+    projects_dir: str
+    archived_dir: str
+    daily_notes_dir: str
+    daily_notes_heading: str
+    register_page: str
+    project_prefix: str
+    program_prefix: str
+    statuses: list[str]
+    areas: list[str]
+    history_heading: str
+    inputs_heading: str
+
+    @property
+    def projects(self) -> Path:
+        return self.vault / self.projects_dir
+
+    @property
+    def archived(self) -> Path:
+        return self.vault / self.archived_dir
+
+
+def load_config(path: Path) -> Config:
+    if not path.is_file():
+        raise PortfolioError(2, f"config not found: {path} (run ccimprove:setup-config, then fill in vault.path)")
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except tomllib.TOMLDecodeError as e:
+        raise PortfolioError(2, f"config is not valid TOML: {path}: {e}")
+    for section, keys in REQUIRED_KEYS.items():
+        if not isinstance(data.get(section), dict):
+            raise PortfolioError(2, f"config lacks section [{section}]")
+        for key in keys:
+            if key not in data[section]:
+                raise PortfolioError(2, f"config lacks {section}.{key}")
+    v, p, voc = data["vault"], data["pages"], data["vocab"]
+    for section, name, val in ([("vault", k, v[k]) for k in REQUIRED_KEYS["vault"]]
+                               + [("pages", k, p[k]) for k in REQUIRED_KEYS["pages"]]
+                               + [("vocab", k, voc[k]) for k in ("history_heading", "inputs_heading")]):
+        if not isinstance(val, str):
+            raise PortfolioError(2, f"config {section}.{name} must be a string")
+    for name, val in (("vault.daily_notes_heading", v["daily_notes_heading"]), ("vocab.history_heading", voc["history_heading"]),
+                      ("vocab.inputs_heading", voc["inputs_heading"])):
+        if not re.fullmatch(r"#{1,6} [^\r\n]*\S", val):
+            raise PortfolioError(2, f"config {name} must be a one-line Markdown heading such as '## Notes', got {val!r}")
+    for name in ("projects_dir", "archived_dir", "daily_notes_dir", "register_page"):
+        parts = Path(v[name]).parts
+        if not parts or Path(v[name]).is_absolute() or ".." in parts:
+            raise PortfolioError(2, f"config vault.{name} must be a relative path inside the vault without '..', got {v[name]!r}")
+    vault = Path(v["path"]).expanduser()
+    if not v["path"] or not vault.is_absolute():
+        raise PortfolioError(2, f"config vault.path must be an absolute path, got {v['path']!r}")
+    if v["git_dir"] and not Path(v["git_dir"]).expanduser().is_absolute():
+        raise PortfolioError(2, f"config vault.git_dir must be an absolute path or empty, got {v['git_dir']!r}")
+    if not vault.is_dir():
+        raise PortfolioError(4, f"vault.path is not a directory: {vault}")
+    root = vault.resolve()
+    for name in ("projects_dir", "archived_dir", "daily_notes_dir", "register_page"):
+        target = (vault / v[name])
+        if not target.resolve().is_relative_to(root):   # non-strict: existing symlink prefixes resolve, missing tails are kept
+            raise PortfolioError(2, f"config vault.{name} resolves outside the vault (symlink?): {v[name]!r}")
+    for name in ("statuses", "areas"):
+        if not isinstance(voc[name], list) or not all(isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _./-]*", x) for x in voc[name]):
+            raise PortfolioError(2, f"vocab.{name} must be a list of plain words (letters, digits, space, _ . / -), written unquoted into YAML")
+    if "archived" not in voc["statuses"]:
+        raise PortfolioError(2, "vocab.statuses must include 'archived' (used by the archive command)")
+    return Config(vault, str(v["git_dir"]), v["projects_dir"], v["archived_dir"], v["daily_notes_dir"],
+                  v["daily_notes_heading"], v["register_page"], p["project_prefix"], p["program_prefix"],
+                  list(voc["statuses"]), list(voc["areas"]), voc["history_heading"], voc["inputs_heading"])
+
+
+# ------------------------------------------------------------------ text ----
+def read_exact(path: Path) -> str:
+    """Read without newline translation so CRLF files round-trip byte for byte."""
+    try:
+        with path.open(encoding="utf-8", newline="") as fh:
+            return fh.read()
+    except UnicodeDecodeError as e:
+        raise PortfolioError(2, f"{path.name}: not UTF-8 text ({e.reason})")
+
+
+def detect_eol(text: str) -> str:
+    i = text.find("\n")
+    return "\r\n" if i > 0 and text[i - 1] == "\r" else "\n"
+
+
+def reject_control_chars(label: str, value: str) -> None:
+    if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", value):
+        raise PortfolioError(2, f"{label} must not contain line breaks or control characters")
+
+
+def format_yaml_scalar(value: str) -> str:
+    """A double-quoted YAML string (JSON strings are valid YAML), so quotes, colons and 'yes' are safe."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+FENCE_RX = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+class FenceTracker:
+    """Tracks fenced code blocks line by line so headings and tables inside them are ignored."""
+
+    def __init__(self) -> None:
+        self.open: tuple[str, int] | None = None   # (fence char, length)
+
+    def feed(self, line: str) -> bool:
+        """Consume one line; True when the line is inside a fence or is a fence delimiter."""
+        m = FENCE_RX.match(line.rstrip("\r"))
+        if self.open is None:
+            if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+                self.open = (m.group(1)[0], len(m.group(1)))
+                return True
+            return False
+        if m and m.group(1)[0] == self.open[0] and len(m.group(1)) >= self.open[1] and not m.group(2).strip():
+            self.open = None
+        return True
+
+
+def heading_level(line: str) -> int:
+    m = re.match(r"^(#{1,6}) ", line.rstrip("\r"))
+    return len(m.group(1)) if m else 0
+
+
+# ----------------------------------------------------------- frontmatter ----
+@dataclass
+class Page:
+    path: Path
+    text: str
+    eol: str
+    bom: str
+    fm_start: int = 0   # index of the line after the opening ---
+    fm_end: int = 0     # index of the closing --- line
+    lines: list[str] = field(default_factory=list)
+
+    @classmethod
+    def read(cls, path: Path) -> Page:
+        return cls.parse(path, read_exact(path))
+
+    @classmethod
+    def parse(cls, path: Path, text: str) -> Page:
+        bom = BOM if text.startswith(BOM) else ""
+        body = text[len(bom):]
+        eol = detect_eol(body)
+        lines = body.split("\n")
+        if not lines or lines[0].rstrip(" \t\r") != "---":
+            raise NoFrontmatter(2, f"{path.name}: no frontmatter block")
+        for i in range(1, len(lines)):
+            if lines[i].rstrip(" \t\r") in ("---", "..."):
+                return cls(path, text, eol, bom, 1, i, lines)
+        raise PortfolioError(2, f"{path.name}: frontmatter never closes")
+
+    @property
+    def basename(self) -> str:
+        return self.path.stem
+
+    def has(self, key: str) -> bool:
+        return bool(self._key_lines(key))
+
+    def _key_lines(self, key: str) -> list[int]:
+        rx = re.compile(rf"^{re.escape(key)}:(\s|$)")
+        return [i for i in range(self.fm_start, self.fm_end) if rx.match(self.lines[i].rstrip("\r"))]
+
+    @staticmethod
+    def _split_value(raw: str) -> tuple[str, str]:
+        """'value   # comment' -> ('value', '   # comment'); a '#' inside quotes belongs to the value."""
+        if raw[:1] in ("[", "{"):
+            close, stack, q, i = {"[": "]", "{": "}"}[raw[0]], [], "", 0
+            while i < len(raw):
+                ch = raw[i]
+                if q:
+                    if ch == "\\" and q == "\"":
+                        i += 1
+                    elif ch == q:
+                        q = ""
+                elif ch in "\"'" and (i == 0 or raw[i - 1] in "[{, "):   # a quote opens a token only at its start
+                    q = ch
+                elif ch in "[{":
+                    stack.append({"[": "]", "{": "}"}[ch])
+                elif ch in "]}":
+                    if not stack or stack[-1] != ch:
+                        raise PortfolioError(2, f"frontmatter value {raw!r} closes {ch!r} without a matching opener")
+                    stack.pop()
+                    if not stack:
+                        break
+                i += 1
+            else:
+                raise PortfolioError(2, f"frontmatter value {raw!r} has an unclosed {raw[0]!r}")
+            value, rest = raw[:i + 1], raw[i + 1:]
+            if rest.strip() and not rest.lstrip().startswith("#"):
+                raise PortfolioError(2, f"frontmatter value {raw!r} has text after the closing {close!r}")
+            return value, rest
+        if raw[:1] in ("\"", "'"):
+            q, i = raw[0], 1
+            while i < len(raw):
+                ch = raw[i]
+                if q == "\"" and ch == "\\":
+                    i += 2
+                    continue
+                if ch == q:
+                    if q == "'" and raw[i + 1:i + 2] == "'":
+                        i += 2
+                        continue
+                    break
+                i += 1
+            else:
+                raise PortfolioError(2, f"frontmatter value {raw!r} has an unclosed quote")
+            value, rest = raw[:i + 1], raw[i + 1:]
+            if rest.strip() and not rest.lstrip().startswith("#"):
+                raise PortfolioError(2, f"frontmatter value {raw!r} has text after the closing quote")
+            return value, rest
+        for i, ch in enumerate(raw):
+            if ch == "#" and (i == 0 or raw[i - 1] in " \t"):
+                value = raw[:i].rstrip()
+                return value, raw[len(value):]
+        return raw.rstrip(), ""
+
+    def get(self, key: str) -> str | None:
+        """The key's scalar value with quotes and any trailing comment removed; None when absent."""
+        idx = self._key_lines(key)
+        if not idx:
+            return None
+        if len(idx) > 1:
+            raise PortfolioError(2, f"{self.basename}: frontmatter key {key!r} appears {len(idx)} times; fix the page first")
+        i = idx[0]
+        raw = self.lines[i].rstrip("\r")[len(key) + 1:].strip()
+        try:
+            value, _ = self._split_value(raw)
+        except PortfolioError as e:
+            raise PortfolioError(2, f"{self.basename}: {key}: {e}")
+        nxt = next((self.lines[j].rstrip("\r") for j in range(i + 1, self.fm_end)
+                    if self.lines[j].strip() and not self.lines[j].lstrip().startswith("#")), "")
+        if (re.match(r"^[|>][+-]?\d*[+-]?$", value) or value[:1] in ("[", "{")
+                or nxt[:1] in (" ", "\t") or nxt == "-" or nxt.startswith("- ")):
+            raise PortfolioError(2, f"{self.basename}: frontmatter key {key!r} is not a plain scalar (list, mapping, block or continued value); this script only rewrites scalars")
+        return _unquote(value)
+
+    def get_list(self, key: str) -> list[str]:
+        """A YAML block list (``- item`` lines) or inline ``[a, b]`` under ``key``; a scalar is one item; absent is []."""
+        idx = self._key_lines(key)
+        if not idx:
+            return []
+        if len(idx) > 1:
+            raise PortfolioError(2, f"{self.basename}: frontmatter key {key!r} appears {len(idx)} times; fix the page first")
+        i = idx[0]
+        raw = self.lines[i].rstrip("\r")[len(key) + 1:].strip()
+        try:
+            raw, _ = self._split_value(raw)
+        except PortfolioError as e:
+            raise PortfolioError(e.code, f"{self.basename}: {key}: {e}")
+        if raw in ("~", "null", "Null", "NULL"):
+            return []
+        if re.match(r"^[|>][+-]?\d*[+-]?$", raw) or raw[:1] == "{":
+            raise PortfolioError(2, f"{self.basename}: frontmatter key {key!r} is not a list")
+        if raw.startswith("["):
+            if not raw.endswith("]"):
+                raise PortfolioError(2, f"{self.basename}: frontmatter key {key!r}: multi-line flow lists are not supported; use '- item' lines")
+            return [_unquote(x) for x in _split_flow_items(raw[1:-1]) if x]
+        if raw:
+            return [_unquote(raw)]
+        items = []
+        for j in range(i + 1, self.fm_end):
+            ln = self.lines[j].rstrip("\r")
+            if not ln.strip() or ln.lstrip().startswith("#"):
+                continue
+            if not ln.startswith((" ", "\t", "-")):
+                break
+            stripped = ln.strip()
+            if not (stripped == "-" or stripped.startswith("- ")):
+                raise PortfolioError(2, f"{self.basename}: frontmatter key {key!r} has a continuation line that is not a list item")
+            val, _ = self._split_value(stripped[1:].strip())
+            if val[:1] == "-" or val[:1] == "[" or re.search(r"^[^\"'\[\]]*:(\s|$)", val):
+                raise PortfolioError(2, f"{self.basename}: frontmatter key {key!r} holds nested lists or mappings; only plain items are supported")
+            items.append(_unquote(val))
+        return items
+
+    def set(self, key: str, value: str) -> None:
+        """Replace the key's value in place, keeping any trailing comment; insert after ``status`` (or at the end) when absent."""
+        self.get(key)  # validates duplicates and scalar shape
+        idx = self._key_lines(key)
+        cr = "\r" if self.eol == "\r\n" else ""
+        if idx:
+            i = idx[0]
+            raw = self.lines[i].rstrip("\r")[len(key) + 1:]
+            lead = raw[:len(raw) - len(raw.lstrip())] or " "
+            _, comment = self._split_value(raw.strip())
+            if comment and comment[0] not in " \t":
+                comment = " " + comment
+            self.lines[i] = f"{key}:{lead}{value}{comment}{cr}"
+            return
+        anchor = self.fm_end
+        for i in range(self.fm_start, self.fm_end):
+            if self.lines[i].startswith("status:"):
+                anchor = i + 1
+                if anchor < self.fm_end and self.lines[anchor].startswith("status_since:") and key != "status_since":
+                    anchor += 1
+                break
+        self.lines.insert(anchor, f"{key}: {value}{cr}")
+        self.fm_end += 1
+
+    def find_heading(self, heading: str) -> int | None:
+        fence = FenceTracker()
+        for i in range(self.fm_end + 1, len(self.lines)):
+            line = self.lines[i].rstrip("\r")
+            if not fence.feed(line) and line == heading:
+                return i
+        return None
+
+    def render(self) -> str:
+        return self.bom + "\n".join(self.lines)
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    """Split the inside of ``[...]`` on commas outside quotes and outside ``[[ ]]``."""
+    items, buf, quote, depth = [], "", "", 0
+    escaped = False
+    for pos, ch in enumerate(inner):
+        if quote:
+            buf += ch
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote == "\"":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'" and not buf.strip():   # a quote opens a token only at its start
+            quote = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(buf.strip())
+            buf = ""
+            continue
+        buf += ch
+    items.append(buf.strip())
+    return items
+
+
+def _unquote(v: str) -> str:
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        inner = v[1:-1]
+        if v[0] == '"':
+            try:
+                return json.loads(v)
+            except ValueError:
+                return inner
+        return inner.replace("''", "'")
+    return v
+
+
+def format_wikilink(name: str) -> str:
+    """A quoted wikilink by basename only; a path inside [[ ]] would not resolve."""
+    base = name.split("/")[-1]
+    if base.endswith(".md"):
+        base = base[:-3]
+    return format_yaml_scalar(f"[[{base}]]")
+
+
+def parse_link_target(value: str | None) -> str:
+    """'[[Program - X]]' or '"[[Program - X]]"' -> 'Program - X'; anything else unchanged."""
+    if value is None or value.strip() in ("", "~", "null", "Null", "NULL"):
+        return ""
+    m = re.match(r'^"?\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]"?$', value.strip())
+    return m.group(1).strip() if m else value.strip()
+
+
+def ensure_projects_readable(cfg: Config) -> None:
+    try:
+        os.listdir(cfg.projects)
+    except PermissionError:
+        raise PortfolioError(4, f"cannot read {cfg.projects} (Full Disk Access missing, or wrong path)")
+    except FileNotFoundError:
+        raise PortfolioError(2, f"projects dir does not exist: {cfg.projects}")
+
+
+def find_page(cfg: Config, name: str) -> Page:
+    """Resolve a project or program page by basename (with or without prefix or .md) under the projects dir."""
+    base = name.split("/")[-1]
+    if base.endswith(".md"):
+        base = base[:-3]
+    candidates = {base, cfg.project_prefix + base, cfg.program_prefix + base}
+    ensure_projects_readable(cfg)
+    hits = [p for p in cfg.projects.rglob("*.md") if p.stem in candidates]
+    if not hits:
+        raise PortfolioError(2, f"no page named {base!r} under {cfg.projects}")
+    if len(hits) > 1:
+        raise PortfolioError(2, f"{base!r} matches more than one page: " + ", ".join(str(h.relative_to(cfg.vault)) for h in hits))
+    page = Page.read(hits[0])
+    ptype = page.get("type")
+    if ptype not in PAGE_TYPES:
+        raise PortfolioError(2, f"{page.basename} is type {ptype!r}, not a project or program page")
+    return page
+
+
+# --------------------------------------------------------- history table ----
+HISTORY_HEADER = "| Date | From | To | Reason | By |"
+HISTORY_RULE = "|---|---|---|---|---|"
+
+
+def _is_rule(line: str) -> bool:
+    s = line.strip()
+    return s.startswith("|") and set(s) <= set("|-: ")
+
+
+def insert_history_row(page: Page, heading: str, row: str) -> None:
+    """Insert ``row`` as the newest row of the history table, creating heading and table when absent."""
+    cr = "\r" if page.eol == "\r\n" else ""
+
+    def crlf(block: list[str]) -> list[str]:
+        return [b + cr for b in block]
+
+    idx = page.find_heading(heading)
+    if idx is None:
+        # after the title when the first non-blank body line is one, else right after the frontmatter
+        at = page.fm_end + 1
+        for i in range(page.fm_end + 1, len(page.lines)):
+            if page.lines[i].strip() == "":
+                continue
+            if page.lines[i].startswith("# "):
+                at = i + 1
+            break
+        block = ["", heading, "", HISTORY_HEADER, HISTORY_RULE, row]
+        if at < len(page.lines) and page.lines[at].strip() != "":
+            block.append("")
+        page.lines[at:at] = crlf(block)
+        return
+    i = idx + 1
+    while i < len(page.lines) and page.lines[i].strip() == "":
+        i += 1
+    if i + 1 < len(page.lines) and page.lines[i].strip().startswith("|") and _is_rule(page.lines[i + 1]):
+        page.lines.insert(i + 2, row + cr)
+    else:
+        block = [HISTORY_HEADER, HISTORY_RULE, row]
+        if i == idx + 1:
+            block.insert(0, "")
+        if i < len(page.lines) and page.lines[i].strip() != "":
+            block.append("")
+        page.lines[i:i] = crlf(block)
+
+
+def split_row(line: str) -> list[str]:
+    """Cells of a table row, honouring the ``\\|`` escape that format_history_row writes."""
+    inner = line.strip()
+    if inner.startswith("|"):
+        inner = inner[1:]
+    cells, buf, i = [], "", 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "\\" and i + 1 < len(inner) and inner[i + 1] in "\\|":
+            buf += inner[i + 1]
+            i += 2
+            continue
+        if ch == "|":
+            cells.append(buf.strip())
+            buf = ""
+        else:
+            buf += ch
+        i += 1
+    if buf.strip() or not inner.endswith("|"):
+        cells.append(buf.strip())
+    return cells
+
+
+def newest_history_row(page: Page, heading: str, field_name: str | None = None) -> dict[str, str] | None:
+    """The newest row (optionally the newest whose From or To names ``field_name``)."""
+    idx = page.find_heading(heading)
+    if idx is None:
+        return None
+    level, fence = heading_level(heading), FenceTracker()
+    for raw in page.lines[idx + 1:]:
+        line = raw.rstrip("\r")
+        if fence.feed(line):
+            continue
+        lvl = heading_level(line)
+        if lvl and lvl <= level:
+            break
+        if not line.strip().startswith("|") or _is_rule(line):
+            continue
+        cells = split_row(line)
+        if len(cells) != 5 or cells[0] == "Date":
+            continue
+        row: dict[str, str] = dict(zip(("date", "from", "to", "reason", "by"), cells))
+        if field_name is None or row["to"].startswith(field_name + ":") or row["from"].startswith(field_name + ":"):
+            return row
+    return None
+
+
+def format_history_row(today: str, field_name: str, old: str, new: str, reason: str, by: str) -> str:
+    cell = escape_cell
+    return f"| {today} | {cell(field_name)}: {cell(old or '—')} | {cell(field_name)}: {cell(new)} | {cell(reason)} | {cell(by)} |"
+
+
+# ------------------------------------------------------------ daily note ----
+def insert_daily_line(text: str, heading: str, line: str) -> str:
+    """Insert ``line`` after the last list item (and its continuation lines) of the heading's block.
+
+    The block ends at the next ``## `` heading. An item's continuation lines are the
+    indented lines that follow it. With no items, the line goes after the last
+    non-blank line of the block (an embed, say) with a blank line before it, or
+    right after the heading when the block is empty.
+    """
+    bom = BOM if text.startswith(BOM) else ""
+    text = text[len(bom):]
+    cr = "\r" if detect_eol(text) == "\r\n" else ""
+    lines = text.split("\n")
+    body_start = 0
+    if lines and lines[0].rstrip(" \t\r") == "---":   # skip a frontmatter block
+        body_start = next((i + 1 for i in range(1, len(lines)) if lines[i].rstrip(" \t\r") == "---"), 0)
+    fenced = []
+    fence = FenceTracker()
+    for i, ln in enumerate(lines):
+        fenced.append(i >= body_start and fence.feed(ln))
+    start = next((i for i in range(body_start, len(lines)) if not fenced[i] and lines[i].rstrip("\r") == heading), None)
+    if start is None:
+        raise PortfolioError(4, f"daily note has no '{heading}' block; add it before applying")
+    level = heading_level(heading)
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        lvl = heading_level(lines[i])
+        if not fenced[i] and lvl and lvl <= level:
+            end = i
+            break
+    last_item = None
+    for i in range(start + 1, end):
+        if not fenced[i] and lines[i].startswith("- "):
+            last_item = i
+    if last_item is not None:
+        at = last_item + 1
+        while at < end and (fenced[at] or (lines[at].rstrip("\r") != "" and lines[at][0] in " \t")):
+            at += 1
+        lines.insert(at, line + cr)
+        return bom + "\n".join(lines)
+    last_content = None
+    for i in range(start + 1, end):
+        s = lines[i].rstrip("\r").strip()
+        if fenced[i] or (s and s != "---"):
+            last_content = i
+    at = (last_content + 1) if last_content is not None else (start + 1)
+    lines[at:at] = [cr, line + cr]
+    return bom + "\n".join(lines)
+
+
+# ---------------------------------------------------------------- mirror ----
+class MirrorLock:
+    """The mkdir lock at $GIT_DIR/writer.lock, shared with any other writer to the mirror.
+
+    Contract: ``mkdir writer.lock`` then write the pid to ``writer.lock/owner``. A lock
+    whose owner is alive is held. One with no owner younger than 5 minutes is being
+    taken. Anything else (owner dead, or older than 60 minutes) is stale and removed.
+    """
+
+    def __init__(self, git_dir: Path):
+        self.lock = git_dir / "writer.lock"
+        self.held = False
+        self.ino = -1
+
+    def __enter__(self) -> MirrorLock:
+        self._take()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        if not self.held:
+            return
+        self.held = False
+        try:
+            if self.lock.stat().st_ino != self.ino:
+                return   # someone reaped our lock as stale and took a new one; it is theirs now
+        except OSError:
+            return
+        for op in ((self.lock / "owner").unlink, self.lock.rmdir):
+            try:
+                op()
+            except OSError:
+                pass
+
+    def _take(self) -> None:
+        for attempt in range(2):
+            try:
+                self.lock.mkdir()
+            except FileExistsError:
+                if attempt:
+                    raise PortfolioError(5, "mirror lock taken by another writer while clearing a stale one; try again")
+                self._reap_if_stale()
+                continue
+            self.held = True
+            try:
+                self.ino = self.lock.stat().st_ino
+                (self.lock / "owner").write_text(f"{os.getpid()}\n")
+            except BaseException:
+                self.__exit__()   # __exit__ is not called when __enter__ raises, so release here
+                raise
+            return
+
+    def _reap_if_stale(self) -> None:
+        owner_file = self.lock / "owner"
+        try:
+            st = self.lock.stat()   # before the owner read: the judgement and the inode must describe one directory
+            owner = owner_file.read_text(errors="replace").strip() if owner_file.is_file() else ""
+            age = dt.datetime.now().timestamp() - st.st_mtime
+        except FileNotFoundError:
+            return   # released between our mkdir and this look; the retry will take it
+        if owner and _pid_alive(owner) and age < 3600:
+            raise PortfolioError(5, f"mirror locked by pid {owner} ({self.lock}); try again in a minute")
+        if not owner and age < 300:
+            raise PortfolioError(5, f"mirror lock is being taken by another writer ({self.lock}); try again in a minute")
+        # Rename the stale lock away, then check we moved the directory we judged (by inode): another
+        # reaper may have reaped it already and taken a fresh lock at the same path in between.
+        graveyard = self.lock.with_name(f"writer.lock.stale-{os.getpid()}")
+        try:
+            os.rename(self.lock, graveyard)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            raise PortfolioError(5, f"stale mirror lock at {self.lock} could not be removed ({e}); remove it by hand")
+        if graveyard.stat().st_ino != st.st_ino:
+            try:
+                os.rename(graveyard, self.lock)   # that was a live lock; put it back
+            except OSError as e:
+                raise PortfolioError(5, f"mirror lock contention; a live lock was moved to {graveyard} and could not be put back ({e}); move it back by hand")
+            raise PortfolioError(5, "mirror lock contention while clearing a stale lock; try again")
+        try:
+            for child in graveyard.iterdir():
+                child.unlink()
+            graveyard.rmdir()
+        except OSError as e:
+            raise PortfolioError(5, f"stale mirror lock moved to {graveyard} but not removed ({e}); remove it by hand")
+
+
+def _pid_alive(pid: str) -> bool:
+    try:
+        n = int(pid)
+        if n <= 0:
+            return False   # 0 and negatives probe process groups, never a single writer
+        os.kill(n, 0)
+        return True
+    except PermissionError:
+        return True   # exists, belongs to another user
+    except (ValueError, ProcessLookupError, OverflowError):
+        return False
+
+
+GIT_ENV_SCRUB = ("GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                 "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_WORK_TREE", "GIT_DIR")
+
+
+def scrubbed_git_env() -> dict[str, str]:
+    """The environment for a git child: inherited git state removed, user and system config off."""
+    env = {k: v for k, v in os.environ.items() if k not in GIT_ENV_SCRUB and not k.startswith("GIT_CONFIG_")}
+    env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", LC_ALL="C",
+               GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null' 'tag.gpgSign=false' 'commit.gpgSign=false' 'log.showSignature=false' 'gpg.program=/usr/bin/false' 'gpg.ssh.program=/usr/bin/false'")
+    return env
+
+
+def run_git(git_dir: Path, work_tree: Path, *args: str) -> subprocess.CompletedProcess:
+    """Run git against the mirror with the vault as the work tree, from the vault, with inherited git state scrubbed."""
+    env = scrubbed_git_env()
+    env.update(GIT_DIR=str(git_dir), GIT_WORK_TREE=str(work_tree), GIT_LITERAL_PATHSPECS="1")
+    try:
+        return subprocess.run(["git", *args], env=env, cwd=str(work_tree), capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise PortfolioError(5, f"git {args[0] if args else ''} did not finish in 120 s")
+    except FileNotFoundError:
+        raise PortfolioError(5, "git is not installed or not on PATH, and vault.git_dir is set")
+
+
+def tag_mirror(cfg: Config, command: str, touched: list[Path]) -> str:
+    """Commit the touched paths if they carry uncommitted edits, then tag HEAD. The caller holds the lock."""
+    git_dir = Path(cfg.git_dir).expanduser()
+    rel = [str(p.relative_to(cfg.vault)) for p in touched if p.exists()]
+    if rel:
+        r = run_git(git_dir, cfg.vault, "status", "--porcelain", "-uall", "--", *rel)
+        if r.returncode != 0:
+            raise PortfolioError(5, f"git status failed: {r.stderr.strip()}")
+        if r.stdout.strip():
+            r = run_git(git_dir, cfg.vault, "add", "--", *rel)
+            if r.returncode != 0:
+                raise PortfolioError(5, f"git add failed: {r.stderr.strip()}")
+            staged = run_git(git_dir, cfg.vault, "diff", "--cached", "--quiet", "--", *rel).returncode
+            if staged == 0:
+                return _tag_head(cfg, git_dir, command)   # staged then reverted: nothing new to snapshot
+            r = run_git(git_dir, cfg.vault, "-c", "user.name=project-portfolio", "-c", "user.email=project-portfolio@localhost",
+                        "commit", "-q", "-m", f"portfolio: snapshot before {command}", "--", *rel)
+            if r.returncode != 0:
+                raise PortfolioError(5, f"git commit of the current pages failed: {r.stderr.strip()}")
+    return _tag_head(cfg, git_dir, command)
+
+
+def _tag_head(cfg: Config, git_dir: Path, command: str) -> str:
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for n in range(50):
+        tag = f"pre-{command}-{stamp}" + (f"-{n}" if n else "")
+        r = run_git(git_dir, cfg.vault, "tag", tag, "HEAD")
+        if r.returncode == 0:
+            return tag
+        if "already exists" not in r.stderr:
+            raise PortfolioError(5, f"git tag {tag} failed: {r.stderr.strip()}")
+    raise PortfolioError(5, "could not find a free tag name")
+
+
+def validate_git_dir(cfg: Config) -> Path | None:
+    if not cfg.git_dir:
+        return None
+    git_dir = Path(cfg.git_dir).expanduser()
+    if not (git_dir / "HEAD").is_file():
+        raise PortfolioError(5, f"vault.git_dir is not a git dir: {git_dir}")
+    return git_dir
+
+
+
+# ------------------------------------------------------------- commands ----
+@dataclass
+class Change:
+    path: Path
+    before: str
+    after: str
+    new_path: Path | None = None   # for moves
+
+    def diff(self) -> str:
+        a = self.before.splitlines(keepends=True)
+        b = self.after.splitlines(keepends=True)
+        return "".join(difflib.unified_diff(a, b, fromfile=str(self.path), tofile=str(self.new_path or self.path)))
+
+
+
+def verify_unchanged(changes: list[Change]) -> None:
+    for c in changes:
+        current = read_exact(c.path) if c.path.exists() else ""
+        if current != c.before:
+            raise PortfolioError(4, f"{c.path.name} changed since the plan was made; nothing written, re-run")
+        if c.new_path is not None and (c.new_path.exists() or c.new_path.is_symlink()):
+            raise PortfolioError(4, f"{c.new_path} appeared since the plan was made; nothing written")
+
+
+def write_changes(changes: list[Change]) -> None:
+    """Re-check every source file, stage all temp files, then replace them; on failure put everything back."""
+    verify_unchanged(changes)
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for c in changes:
+            target = c.new_path or c.path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staged.append((stage_text(target, c.after, c.path if c.path.exists() else None), target))
+    except BaseException as e:
+        _unlink_all(t for t, _ in staged)
+        if isinstance(e, OSError):
+            raise PortfolioError(4, f"could not stage the write: {e}")
+        raise
+    done: list[Change] = []
+    try:
+        for c, (tmp, target) in zip(changes, staged):
+            if c.new_path is not None:
+                os.link(tmp, target)   # exclusive: fails with EEXIST instead of clobbering a file that appeared meanwhile
+                done.append(c)         # before the unlink, so an interrupt here still rolls the link back
+                tmp.unlink()
+            else:
+                os.replace(tmp, target)
+                done.append(c)
+        for c in changes:
+            if c.new_path is not None and not same_file(c.new_path, c.path):
+                c.path.unlink()
+    except BaseException as e:   # an interrupt between two replaces must roll back too
+        _unlink_all(t for t, _ in staged)
+        failed = _restore(done)
+        if failed:
+            raise PortfolioError(9, f"write failed ({e}) and these could not be restored: {', '.join(failed)}; restore them from the mirror tag")
+        if isinstance(e, OSError):
+            raise PortfolioError(4, f"write failed and the originals were restored: {e}")
+        raise
+
+
+def stage_text(target: Path, text: str, mode_from: Path | None) -> Path:
+    """Write ``text`` to a fresh, uniquely named temp file beside ``target`` (never following a symlink), fsynced."""
+    fd, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".portfolio-tmp", dir=str(target.parent))
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode_from is not None:
+            shutil.copymode(mode_from, tmp)
+        else:
+            os.chmod(tmp, 0o666 & ~UMASK)
+    except BaseException:
+        _unlink_all([tmp])
+        raise
+    return tmp
+
+
+def _unlink_all(paths) -> None:
+    for p in paths:
+        try:
+            Path(p).unlink()
+        except OSError:
+            pass
+
+
+def same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _restore(done: list[Change]) -> list[str]:
+    """Put each written change back as it was, atomically; return the names that could not be restored."""
+    failed = []
+    for c in done:
+        tmp = None
+        try:
+            if c.before == "":
+                if c.path.exists():
+                    c.path.unlink()   # the file did not exist before
+            else:
+                tmp = stage_text(c.path, c.before, c.path if c.path.exists() else None)
+                os.replace(tmp, c.path)
+            if c.new_path is not None and not same_file(c.new_path, c.path) and c.new_path.exists():
+                c.new_path.unlink()
+        except OSError:
+            if tmp is not None:
+                _unlink_all([tmp])
+            failed.append(c.path.name)
+    return failed
+
+

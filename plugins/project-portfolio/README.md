@@ -29,7 +29,7 @@ python3 scripts/portfolio.py archive "Old Thing" --reason "will not be done" --a
 
 ## Contract: `~/.mstack/project-portfolio/config.toml`
 
-The script is generic. Everything about your vault comes from this file; a missing key stops the command with its name. Copy `config-defaults/config.example.toml` there and fill it in.
+The script is generic. Everything about your vault comes from this file; a missing key stops the command with its name. `ccimprove:setup-config` seeds it from `config-defaults/config.toml`; then fill in `vault.path` and, if you keep a git mirror, `vault.git_dir`.
 
 | Key | Meaning |
 |---|---|
@@ -46,7 +46,7 @@ The script is generic. Everything about your vault comes from this file; a missi
 ## Rules the script enforces
 
 - Program pages (`type: program`) carry no `status` or `milestone`; the command refuses.
-- A value equal to the current one is exit 3 and writes nothing.
+- A value equal to the current one is exit 3 and writes nothing, unless the history table disagrees (no row for that field, or its newest row names another value): then the row is recorded with the reason suffixed `(recorded; value unchanged)`, `status_since` is filled if missing, and the key is left as it is. This is how pages that predate the script get their first row.
 - Frontmatter edits are line-surgical: only the owned key's value changes; a trailing `# comment` on the line, the rest of the file, a BOM and CRLF line endings are kept. Keys with list or block values, or that appear twice, are refused rather than corrupted.
 - Only pages with `type: project` or `type: program` are touched; a task or doc note with the same basename is refused.
 - Wikilinks are written by basename only (`"[[Program - X]]"`), never with a folder inside the brackets.
@@ -96,6 +96,16 @@ beads: my-repo   # optional
 | 4 | vault, page or daily note not in a writable state; a file changed mid-run, or a write failed and the originals were restored |
 | 5 | mirror locked or git failed before any write |
 | 9 | unexpected failure |
+
+## Layout
+
+| File | Holds |
+|---|---|
+| `scripts/portfolio.py` | the CLI: argument parsing, the transitions (`set-*`, `archive`) and `main` |
+| `scripts/portfolio_core.py` | config, frontmatter pages, history table, daily note, mirror lock, git, the all-or-none writer |
+| `scripts/portfolio_report.py` | the page inventory, `lint` and `register` |
+
+The modules import each other by name; `portfolio.py` puts its own directory on `sys.path`, so it also runs under `python3 -I`. A job that wants the reports without the CLI adds `scripts/` to `sys.path`, imports `portfolio_report`, and passes the `Change` that `plan_register` returns to `portfolio_core.write_changes` to write it.
 
 ## Tests
 

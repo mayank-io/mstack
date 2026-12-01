@@ -1,4 +1,4 @@
-"""Tests for portfolio.py: every row of the implementation plan's smoke table plus one test per helper.
+"""Tests for the project-portfolio scripts (portfolio.py, portfolio_core.py, portfolio_report.py): every smoke-table row plus one test per helper.
 
 Each test builds a throwaway vault under tmp_path; nothing touches a real vault or git dir.
 """
@@ -15,6 +15,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import portfolio as pf  # noqa: E402
+import portfolio_core as pc  # noqa: E402
+import portfolio_report as pr  # noqa: E402
 
 TODAY = "2026-12-01"
 
@@ -172,9 +174,28 @@ def test_04_program_pages_carry_no_status(tmp_path, capsys):
 
 def test_05_no_change_is_exit_3(tmp_path, capsys):
     vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Example", LEAF_OK)   # key and newest history row agree
     rc, out, err = run(cfg, "set-status", "Example", "active", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 3 and "already" in err and out == ""
-    assert page_text(vault) == PAGE
+    assert page_text(vault) == LEAF_OK
+
+
+def test_05b_unchanged_value_with_no_row_records_the_row(tmp_path, capsys):
+    """Migration and hand-edit repair: the key is right but the history does not say so."""
+    vault, cfg = make_vault(tmp_path)
+    rc, _, err = run(cfg, "set-status", "Example", "active", "--reason", "migrate", "--apply", capsys=capsys)
+    assert rc == 0, err
+    text = page_text(vault)
+    assert "status: active\n" in text and "status_since: " in text
+    assert "| status: — | status: active | migrate (recorded; value unchanged) | user |" in text
+    rc, _, err = run(cfg, "set-status", "Example", "active", "--reason", "again", "--apply", capsys=capsys)
+    assert rc == 3   # now the row agrees
+    # disagreeing row: key says active, newest row says paused
+    disagree = LEAF_OK.replace("| status: — | status: active |", "| status: active | status: paused |")
+    write_leaf(vault, "Example", disagree)
+    rc, _, err = run(cfg, "set-status", "Example", "active", "--reason", "repair", "--apply", capsys=capsys)
+    assert rc == 0 and "| status: paused | status: active | repair (recorded; value unchanged) |" in page_text(vault)
+    assert page_text(vault).count("status_since:") == 1
 
 
 def test_06_set_milestone_inserts_key_and_row(tmp_path, capsys):
@@ -232,8 +253,8 @@ def test_10b_second_row_goes_on_top(tmp_path, capsys):
     run(cfg, "set-status", "Example", "active", "--reason", "two", "--apply", capsys=capsys)
     text = page_text(vault)
     assert text.index("| two |") < text.index("| one |")
-    page = pf.Page.read(vault / "Notes/Projects/Project - Example.md")
-    assert pf.newest_history_row(page, "## Status history")["reason"] == "two"
+    page = pc.Page.read(vault / "Notes/Projects/Project - Example.md")
+    assert pc.newest_history_row(page, "## Status history")["reason"] == "two"
 
 
 def test_11_daily_note_without_notes_block(tmp_path, capsys):
@@ -326,18 +347,18 @@ def test_15_crlf_frontmatter_and_body_status_untouched(tmp_path, capsys):
 def test_page_read_rejects_missing_frontmatter(tmp_path):
     p = tmp_path / "x.md"
     p.write_text("# no frontmatter\n")
-    with pytest.raises(pf.PortfolioError) as e:
-        pf.Page.read(p)
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.Page.read(p)
     assert e.value.code == 2
     p.write_text("---\nstatus: a\n")
-    with pytest.raises(pf.PortfolioError):
-        pf.Page.read(p)
+    with pytest.raises(pc.PortfolioError):
+        pc.Page.read(p)
 
 
 def test_page_get_and_set(tmp_path):
     p = tmp_path / "x.md"
     p.write_text('---\ntype: project\nstatus: active   # comment\nprogram: "[[P]]"\n---\n\n# T\n')
-    page = pf.Page.read(p)
+    page = pc.Page.read(p)
     assert page.get("type") == "project"
     assert page.get("program") == "[[P]]"
     assert page.get("missing") is None
@@ -353,19 +374,19 @@ def test_page_get_and_set(tmp_path):
 
 
 def test_wikilink_and_link_target():
-    assert pf.format_wikilink("Notes/Projects/Program - X.md") == '"[[Program - X]]"'
-    assert pf.format_wikilink("Program - X") == '"[[Program - X]]"'
-    assert pf.parse_link_target('"[[Program - X]]"') == "Program - X"
-    assert pf.parse_link_target("[[Program - X|alias]]") == "Program - X"
-    assert pf.parse_link_target("plain") == "plain"
-    assert pf.parse_link_target(None) == ""
+    assert pc.format_wikilink("Notes/Projects/Program - X.md") == '"[[Program - X]]"'
+    assert pc.format_wikilink("Program - X") == '"[[Program - X]]"'
+    assert pc.parse_link_target('"[[Program - X]]"') == "Program - X"
+    assert pc.parse_link_target("[[Program - X|alias]]") == "Program - X"
+    assert pc.parse_link_target("plain") == "plain"
+    assert pc.parse_link_target(None) == ""
 
 
 def test_history_insert_into_existing_table_without_title(tmp_path):
     p = tmp_path / "x.md"
     p.write_text("---\ntype: project\n---\n\nintro\n\n## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| 2026-01-01 | a | b | c | d |\n\n## Next\n")
-    page = pf.Page.read(p)
-    pf.insert_history_row(page, "## Status history", "| 2026-02-02 | x | y | z | w |")
+    page = pc.Page.read(p)
+    pc.insert_history_row(page, "## Status history", "| 2026-02-02 | x | y | z | w |")
     text = page.render()
     assert text.index("2026-02-02") < text.index("2026-01-01")
     assert text.count("| Date |") == 1
@@ -374,34 +395,34 @@ def test_history_insert_into_existing_table_without_title(tmp_path):
 def test_history_insert_heading_without_table(tmp_path):
     p = tmp_path / "x.md"
     p.write_text("---\ntype: project\n---\n\n# T\n\n## Status history\n\n## Next\n")
-    page = pf.Page.read(p)
-    pf.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
+    page = pc.Page.read(p)
+    pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
     text = page.render()
     assert "## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | f | t | r | b |\n\n## Next" in text
 
 
 def test_history_row_escapes_pipes():
-    row = pf.format_history_row("2026-12-01", "status", "a", "b", "why | not", "user")
+    row = pc.format_history_row("2026-12-01", "status", "a", "b", "why | not", "user")
     assert row == "| 2026-12-01 | status: a | status: b | why \\| not | user |"
-    assert pf.format_history_row("d", "milestone", "", "M1", "r", "u").startswith("| d | milestone: — | milestone: M1 |")
+    assert pc.format_history_row("d", "milestone", "", "M1", "r", "u").startswith("| d | milestone: — | milestone: M1 |")
 
 
 def test_daily_line_insert_positions():
     text = "## Notes\n\n- a\n- b\n\n## Tomorrow\n- plan\n"
-    out = pf.insert_daily_line(text, "## Notes", "- new")
+    out = pc.insert_daily_line(text, "## Notes", "- new")
     assert out == "## Notes\n\n- a\n- b\n- new\n\n## Tomorrow\n- plan\n"
-    out = pf.insert_daily_line("## Notes\n\n## Tomorrow\n", "## Notes", "- new")
+    out = pc.insert_daily_line("## Notes\n\n## Tomorrow\n", "## Notes", "- new")
     assert out == "## Notes\n\n- new\n\n## Tomorrow\n"
     # fresh daily note from the template: embed, blank, rule; the line goes after the embed with a blank before it
-    out = pf.insert_daily_line("## Notes\n\n![Daily.base](Daily.base)\n\n---\n## Next\n", "## Notes", "- new")
+    out = pc.insert_daily_line("## Notes\n\n![Daily.base](Daily.base)\n\n---\n## Next\n", "## Notes", "- new")
     assert out == "## Notes\n\n![Daily.base](Daily.base)\n\n- new\n\n---\n## Next\n"
     # continuation lines of the last item stay attached to it
-    out = pf.insert_daily_line("## Notes\n- a\n  - sub\n\n## Next\n", "## Notes", "- new")
+    out = pc.insert_daily_line("## Notes\n- a\n  - sub\n\n## Next\n", "## Notes", "- new")
     assert out == "## Notes\n- a\n  - sub\n- new\n\n## Next\n"
-    out = pf.insert_daily_line("## Notes\n- only\n", "## Notes", "- new")
+    out = pc.insert_daily_line("## Notes\n- only\n", "## Notes", "- new")
     assert out == "## Notes\n- only\n- new\n"
-    with pytest.raises(pf.PortfolioError) as e:
-        pf.insert_daily_line("# x\n", "## Notes", "- new")
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.insert_daily_line("# x\n", "## Notes", "- new")
     assert e.value.code == 4
 
 
@@ -439,7 +460,7 @@ def test_inline_comment_is_not_part_of_the_value(tmp_path, capsys):
     p = vault / "Notes/Projects/Project - Example.md"
     p.write_text(PAGE.replace("status: active", "status: active # active | paused | icebox"))
     rc, _, err = run(cfg, "set-status", "Example", "active", "--reason", "r", capsys=capsys)
-    assert rc == 3  # already active; the comment is not compared
+    assert rc == 0 and "status: active -> active" not in err   # already active; the comment is not compared; only the row is recorded
     rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 0 and "status: paused # active | paused | icebox\n" in page_text(vault)
     assert f"| {TODAY} | status: active | status: paused | r | user |" in page_text(vault)
@@ -496,7 +517,7 @@ def test_write_failure_restores_the_page(tmp_path, capsys, monkeypatch):
         if Path(dst) == daily:
             raise OSError("disk full")
         return real_replace(src, dst)
-    monkeypatch.setattr(pf.os, "replace", flaky)
+    monkeypatch.setattr(os, "replace", flaky)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 4 and "originals were restored" in err
     assert page_text(vault) == PAGE and daily_text(vault) == DAILY
@@ -531,9 +552,9 @@ def test_two_applies_in_one_second_get_distinct_tags(tmp_path, capsys):
 def test_history_row_round_trips_escaped_pipes(tmp_path):
     p = tmp_path / "x.md"
     p.write_text("---\ntype: project\n---\n\n# T\n")
-    page = pf.Page.read(p)
-    pf.insert_history_row(page, "## Status history", pf.format_history_row("d", "milestone", "a|b", "c", "why | not", "u"))
-    row = pf.newest_history_row(page, "## Status history")
+    page = pc.Page.read(p)
+    pc.insert_history_row(page, "## Status history", pc.format_history_row("d", "milestone", "a|b", "c", "why | not", "u"))
+    row = pc.newest_history_row(page, "## Status history")
     assert row == {"date": "d", "from": "milestone: a|b", "to": "milestone: c", "reason": "why | not", "by": "u"}
 
 
@@ -583,8 +604,8 @@ def test_bom_is_kept(tmp_path, capsys):
 def test_history_block_is_not_inserted_inside_a_code_fence(tmp_path):
     p = tmp_path / "x.md"
     p.write_text("---\ntype: project\n---\n\nintro\n\n```bash\n# not a title\n```\n")
-    page = pf.Page.read(p)
-    pf.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
+    page = pc.Page.read(p)
+    pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
     text = page.render()
     assert text.index("## Status history") < text.index("```bash")
 
@@ -598,7 +619,7 @@ def test_interrupt_between_writes_rolls_back(tmp_path, capsys, monkeypatch):
         if Path(dst) == daily:
             raise KeyboardInterrupt
         return real_replace(src, dst)
-    monkeypatch.setattr(pf.os, "replace", interrupted)
+    monkeypatch.setattr(os, "replace", interrupted)
     with pytest.raises(KeyboardInterrupt):
         run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
     assert page_text(vault) == PAGE and daily_text(vault) == DAILY
@@ -620,7 +641,7 @@ def test_restore_failure_is_reported_as_9(tmp_path, capsys, monkeypatch):
             raise OSError("read-only")   # the second replace onto the page is the restore
         seen.append(Path(dst))
         return real_replace(src, dst)
-    monkeypatch.setattr(pf.os, "replace", flaky)
+    monkeypatch.setattr(os, "replace", flaky)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 9 and "could not be restored" in err and page.name in err
 
@@ -634,7 +655,7 @@ def test_tag_is_printed_before_the_write_and_lock_released_on_failure(tmp_path, 
         if Path(dst) == daily:
             raise OSError("disk full")
         return real_replace(src, dst)
-    monkeypatch.setattr(pf.os, "replace", flaky)
+    monkeypatch.setattr(os, "replace", flaky)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 4 and "restore point: tag pre-set-status-" in err
     assert not (tmp_path / "mirror.git" / "writer.lock").exists()
@@ -657,12 +678,12 @@ def test_pipes_in_reason_are_escaped_in_the_daily_line(tmp_path, capsys):
     rc, _, _ = run(cfg, "set-status", "Example", "paused", "--reason", "a | b", "--apply", capsys=capsys)
     assert rc == 0
     line = next(ln for ln in daily_text(vault).splitlines() if ln.startswith("- project-portfolio"))
-    assert pf.split_row("|" + line[2:] + "|")[3] == "a | b"
-    assert len(pf.split_row("|" + line[2:] + "|")) == 5
+    assert pc.split_row("|" + line[2:] + "|")[3] == "a | b"
+    assert len(pc.split_row("|" + line[2:] + "|")) == 5
 
 
 def test_daily_block_ends_at_same_level_heading(tmp_path):
-    out = pf.insert_daily_line("## Day\n### Log\n- a\n### Other\n- b\n", "### Log", "- new")
+    out = pc.insert_daily_line("## Day\n### Log\n- a\n### Other\n- b\n", "### Log", "- new")
     assert out == "## Day\n### Log\n- a\n- new\n### Other\n- b\n"
 
 
@@ -697,13 +718,13 @@ def test_git_dir_not_a_git_dir_is_5(tmp_path, capsys):
 
 def test_git_failure_releases_lock_and_writes_nothing(tmp_path, capsys, monkeypatch):
     vault, cfg = make_vault(tmp_path, git=True)
-    real = pf.run_git
+    real = pc.run_git
 
     def failing(git_dir, work_tree, *args):
         if args and args[0] == "tag":
             return subprocess.CompletedProcess(args, 128, "", "fatal: boom")
         return real(git_dir, work_tree, *args)
-    monkeypatch.setattr(pf, "run_git", failing)
+    monkeypatch.setattr(pc, "run_git", failing)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 5 and "fatal: boom" in err
     assert not (tmp_path / "mirror.git" / "writer.lock").exists() and page_text(vault) == PAGE
@@ -920,21 +941,21 @@ def test_b14_b15_register_last_touched_and_beads(tmp_path, capsys):
 
 
 def test_helpers_parse_date_and_repo_contract(tmp_path):
-    assert pf.parse_date("2026-01-31") == dt.date(2026, 1, 31)
-    assert pf.parse_date("2026-13-01") is None and pf.parse_date("") is None
+    assert pr.parse_date("2026-01-31") == dt.date(2026, 1, 31)
+    assert pr.parse_date("2026-13-01") is None and pr.parse_date("") is None
     repo = tmp_path / "r"
     repo.mkdir()
-    assert pf.read_repo_contract(repo) is None
+    assert pr.read_repo_contract(repo) is None
     (repo / "PROJECT.md").write_text('---\nname: r\nvault_pages:\n  - "[[Project - A]]"\n  - "[[Project - B|alias]]"\nbeads: r\n---\nbody\n')
-    c = pf.read_repo_contract(repo)
+    c = pr.read_repo_contract(repo)
     assert c.name == "r" and c.vault_pages == ["Project - A", "Project - B"] and c.beads == "r"
 
 
 # ---- regression tests from the Phase 3 reviews ------------------------------------
 @pytest.fixture(autouse=True)
 def _clear_caches():
-    pf.read_last_commit_date.cache_clear()
-    pf._CONTRACT_CACHE.clear()
+    pr.read_last_commit_date.cache_clear()
+    pr._CONTRACT_CACHE.clear()
     yield
 
 
@@ -949,12 +970,12 @@ def mirror_git(tmp_path, *args):
 def test_edit_under_lock_leaves_no_commit_or_tag(tmp_path, capsys, monkeypatch):
     vault, cfg = make_vault(tmp_path, git=True)
     page = vault / "Notes/Projects/Project - Example.md"
-    original = pf.MirrorLock.__enter__
+    original = pc.MirrorLock.__enter__
 
     def racing(self):
         page.write_text(PAGE + "\nedited under the lock\n")
         return original(self)
-    monkeypatch.setattr(pf.MirrorLock, "__enter__", racing)
+    monkeypatch.setattr(pc.MirrorLock, "__enter__", racing)
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 4 and "changed since the plan" in err
     assert mirror_git(tmp_path, "tag") == "" and mirror_git(tmp_path, "rev-list", "--count", "HEAD").strip() == "1"
@@ -970,7 +991,7 @@ def test_archive_rollback_restores_the_move(tmp_path, capsys, monkeypatch):
         if Path(dst) == daily:
             raise OSError("disk full")
         return real(src, dst)
-    monkeypatch.setattr(pf.os, "replace", flaky)
+    monkeypatch.setattr(os, "replace", flaky)
     rc, _, err = run(cfg, "archive", "Example", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 4 and "originals were restored" in err
     assert page_text(vault) == PAGE and not (vault / "Notes/Projects/Archived/Project - Example.md").exists()
@@ -980,12 +1001,12 @@ def test_archive_rollback_restores_the_move(tmp_path, capsys, monkeypatch):
 def test_archive_destination_appearing_is_refused(tmp_path, capsys, monkeypatch):
     vault, cfg = make_vault(tmp_path)
     dest = vault / "Notes/Projects/Archived/Project - Example.md"
-    original = pf.verify_unchanged
+    original = pc.verify_unchanged
 
     def racing(changes):
         dest.symlink_to(tmp_path / "elsewhere")
         return original(changes)
-    monkeypatch.setattr(pf, "verify_unchanged", racing)
+    monkeypatch.setattr(pc, "verify_unchanged", racing)
     rc, _, err = run(cfg, "archive", "Example", "--reason", "r", "--apply", capsys=capsys)
     assert rc == 4 and "appeared since the plan" in err and page_text(vault) == PAGE
 
@@ -1020,7 +1041,7 @@ def test_run_git_ignores_inherited_git_env_and_literal_pathspecs(tmp_path, capsy
 def test_restore_deletes_a_file_that_did_not_exist(tmp_path):
     p = tmp_path / "new.md"
     p.write_text("x")
-    assert pf._restore([pf.Change(p, "", "x")]) == [] and not p.exists()
+    assert pc._restore([pc.Change(p, "", "x")]) == [] and not p.exists()
 
 
 def test_mode_is_preserved_and_new_files_get_umask_mode(tmp_path, capsys):
@@ -1031,7 +1052,7 @@ def test_mode_is_preserved_and_new_files_get_umask_mode(tmp_path, capsys):
     assert rc == 0
     assert (vault / "Notes/Projects/Archived/Project - Example.md").stat().st_mode & 0o777 == 0o600
     rc, _, _ = run(cfg, "register", "--apply", capsys=capsys)
-    assert (vault / "Notes/Projects/Project Portfolio.md").stat().st_mode & 0o777 == 0o666 & ~pf.UMASK
+    assert (vault / "Notes/Projects/Project Portfolio.md").stat().st_mode & 0o777 == 0o666 & ~pc.UMASK
 
 
 def test_symlinked_target_is_not_followed(tmp_path, capsys):
@@ -1048,7 +1069,7 @@ def test_symlinked_target_is_not_followed(tmp_path, capsys):
 def test_lock_release_leaves_a_lock_it_did_not_create(tmp_path):
     gd = tmp_path / "gd"
     gd.mkdir()
-    lock = pf.MirrorLock(gd)
+    lock = pc.MirrorLock(gd)
     lock.__enter__()
     shutil.rmtree(gd / "writer.lock")           # another writer reaped ours as stale...
     (gd / "writer.lock").mkdir()                # ...and took a fresh lock (new inode)
@@ -1086,9 +1107,9 @@ def test_reap_detects_a_live_lock_swapped_in(tmp_path, monkeypatch):
             shutil.rmtree(dst)
             Path(dst).mkdir()
             (Path(dst) / "owner").write_text("4242\n")
-    monkeypatch.setattr(pf.os, "rename", swap)
-    with pytest.raises(pf.PortfolioError) as e:
-        pf.MirrorLock(gd).__enter__()
+    monkeypatch.setattr(os, "rename", swap)
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.MirrorLock(gd).__enter__()
     assert e.value.code == 5 and "contention" in str(e.value)
     assert (lock / "owner").read_text().strip() == "4242"   # the live lock was put back
 
@@ -1099,15 +1120,15 @@ def test_rename_failures_during_reap(tmp_path, monkeypatch):
     lock = gd / "writer.lock"
     lock.mkdir()
     (lock / "owner").write_text("999999\n")
-    monkeypatch.setattr(pf.os, "rename", lambda s, d: (_ for _ in ()).throw(PermissionError("nope")))
-    with pytest.raises(pf.PortfolioError) as e:
-        pf.MirrorLock(gd).__enter__()
+    monkeypatch.setattr(os, "rename", lambda s, d: (_ for _ in ()).throw(PermissionError("nope")))
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.MirrorLock(gd).__enter__()
     assert e.value.code == 5 and "remove it by hand" in str(e.value)
 
 
 @pytest.mark.parametrize("pid,alive", [("0", False), ("-1", False), ("abc", False), ("99999999999", False), (str(os.getpid()), True)])
 def test_pid_alive(pid, alive):
-    assert pf._pid_alive(pid) is alive
+    assert pc._pid_alive(pid) is alive
 
 
 @pytest.mark.parametrize("body,fenced_heading", [
@@ -1121,20 +1142,20 @@ def test_pid_alive(pid, alive):
 def test_fence_tracker_in_find_heading(tmp_path, body, fenced_heading):
     p = tmp_path / "x.md"
     p.write_text("---\ntype: project\n---\n\n# T\n\n" + body)
-    page = pf.Page.read(p)
+    page = pc.Page.read(p)
     assert (page.find_heading("## Status history") is None) is fenced_heading
     if fenced_heading:
-        assert pf.newest_history_row(page, "## Status history") is None
-        pf.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
+        assert pc.newest_history_row(page, "## Status history") is None
+        pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
         assert page.render().count("## Status history") == 2 and page.render().index("## Status history") < page.render().index(body.split("\n")[0])
 
 
 def test_daily_line_bom_fence_and_frontmatter():
-    out = pf.insert_daily_line("\ufeff## Notes\n- a\n", "## Notes", "- new")
+    out = pc.insert_daily_line("\ufeff## Notes\n- a\n", "## Notes", "- new")
     assert out == "\ufeff## Notes\n- a\n- new\n"
-    out = pf.insert_daily_line("```\n## Notes\n- fenced\n```\n## Notes\n- a\n", "## Notes", "- new")
+    out = pc.insert_daily_line("```\n## Notes\n- fenced\n```\n## Notes\n- a\n", "## Notes", "- new")
     assert out == "```\n## Notes\n- fenced\n```\n## Notes\n- a\n- new\n"
-    out = pf.insert_daily_line("---\ntitle: ## Notes\n---\n## Notes\n- a\n", "## Notes", "- new")
+    out = pc.insert_daily_line("---\ntitle: ## Notes\n---\n## Notes\n- a\n", "## Notes", "- new")
     assert out == "---\ntitle: ## Notes\n---\n## Notes\n- a\n- new\n"
 
 
@@ -1143,20 +1164,20 @@ def test_daily_line_bom_fence_and_frontmatter():
     ("m: 'it''s' # c", "it's"),
     ("m: don't # c", "don't"),
     ("m:   # todo", ""),
-    ('m: "open', pf.PortfolioError),
-    ('m: "a" junk', pf.PortfolioError),
-    ("m: >-\n  x", pf.PortfolioError),
-    ("m: |2+\n  x", pf.PortfolioError),
-    ("m: [a]", pf.PortfolioError),
-    ("m: {a: b}", pf.PortfolioError),
-    ("m: M1\n  continued", pf.PortfolioError),
+    ('m: "open', pc.PortfolioError),
+    ('m: "a" junk', pc.PortfolioError),
+    ("m: >-\n  x", pc.PortfolioError),
+    ("m: |2+\n  x", pc.PortfolioError),
+    ("m: [a]", pc.PortfolioError),
+    ("m: {a: b}", pc.PortfolioError),
+    ("m: M1\n  continued", pc.PortfolioError),
 ])
 def test_page_get_edge_cases(tmp_path, line, expect):
     p = tmp_path / "x.md"
     p.write_text(f"---\n{line}\n---\n")
-    page = pf.Page.read(p)
-    if expect is pf.PortfolioError:
-        with pytest.raises(pf.PortfolioError):
+    page = pc.Page.read(p)
+    if expect is pc.PortfolioError:
+        with pytest.raises(pc.PortfolioError):
             page.get("m")
     else:
         assert page.get("m") == expect
@@ -1165,7 +1186,7 @@ def test_page_get_edge_cases(tmp_path, line, expect):
 def test_set_keeps_comment_spacing_and_round_trips_quotes(tmp_path, capsys):
     p = tmp_path / "x.md"
     p.write_text("---\nstatus:   # todo\n---\n")
-    page = pf.Page.read(p)
+    page = pc.Page.read(p)
     page.set("status", "paused")
     assert page.render().split("\n")[1] == "status:   paused # todo"
     vault, cfg = make_vault(tmp_path)
@@ -1178,30 +1199,30 @@ def test_set_keeps_comment_spacing_and_round_trips_quotes(tmp_path, capsys):
     ("r: ~", []),
     ("r: null", []),
     ('r: [a, "[[b, c]]"]', ["a", "[[b, c]]"]),
-    ("r: [a,\n  b]", pf.PortfolioError),
-    ("r:\n  - - x", pf.PortfolioError),
-    ("r:\n  - k: v", pf.PortfolioError),
-    ("r:\n  not an item", pf.PortfolioError),
-    ("r: |\n  x", pf.PortfolioError),
+    ("r: [a,\n  b]", pc.PortfolioError),
+    ("r:\n  - - x", pc.PortfolioError),
+    ("r:\n  - k: v", pc.PortfolioError),
+    ("r:\n  not an item", pc.PortfolioError),
+    ("r: |\n  x", pc.PortfolioError),
     ("r:\n  - a\n\n  - b", ["a", "b"]),
 ])
 def test_get_list_shapes(tmp_path, line, expect):
     p = tmp_path / "x.md"
     p.write_text(f"---\n{line}\n---\n")
-    page = pf.Page.read(p)
-    if expect is pf.PortfolioError:
-        with pytest.raises(pf.PortfolioError):
+    page = pc.Page.read(p)
+    if expect is pc.PortfolioError:
+        with pytest.raises(pc.PortfolioError):
             page.get_list("r")
     else:
         assert page.get_list("r") == expect
 
 
 def test_format_wikilink_quotes(tmp_path):
-    assert pf.format_wikilink('Program - "Q"') == '"[[Program - \\"Q\\"]]"'
+    assert pc.format_wikilink('Program - "Q"') == '"[[Program - \\"Q\\"]]"'
     p = tmp_path / "x.md"
-    link = pf.format_wikilink('Program - "Q"')
+    link = pc.format_wikilink('Program - "Q"')
     p.write_text(f"---\nprogram: {link}\n---\n")
-    assert pf.parse_link_target(pf.Page.read(p).get("program")) == 'Program - "Q"'
+    assert pc.parse_link_target(pc.Page.read(p).get("program")) == 'Program - "Q"'
 
 
 @pytest.mark.parametrize("edit", [
@@ -1344,12 +1365,12 @@ def test_program_child_count_wording(tmp_path, capsys):
 def test_read_last_commit_date_subdir_and_empty_repo(tmp_path):
     repo = make_repo(tmp_path, "r", None, commit_date="2026-06-15T12:00:00Z")
     (repo / "sub").mkdir()
-    assert pf.read_last_commit_date(repo / "sub") is None
+    assert pr.read_last_commit_date(repo / "sub") is None
     empty = tmp_path / "empty"
     empty.mkdir()
     subprocess.run(["git", "init", "-q", str(empty)], check=True, env=git_env())
-    assert pf.read_last_commit_date(empty) is None
-    assert pf.read_last_commit_date(repo) == dt.datetime.fromtimestamp(dt.datetime(2026, 6, 15, 12, tzinfo=dt.timezone.utc).timestamp()).date()
+    assert pr.read_last_commit_date(empty) is None
+    assert pr.read_last_commit_date(repo) == dt.datetime.fromtimestamp(dt.datetime(2026, 6, 15, 12, tzinfo=dt.timezone.utc).timestamp()).date()
 
 
 def test_register_never_runs_a_repo_gpg_program(tmp_path, capsys):
@@ -1406,8 +1427,8 @@ def test_tag_mirror_snapshots_untracked_files_and_tolerates_reverted_staging(tmp
 
 
 def test_split_row_handles_escaped_backslash_before_pipe():
-    row = pf.format_history_row("d", "status", "a\\", "b", "r", "u")
-    assert pf.split_row(row) == ["d", "status: a\\", "status: b", "r", "u"]
+    row = pc.format_history_row("d", "status", "a\\", "b", "r", "u")
+    assert pc.split_row(row) == ["d", "status: a\\", "status: b", "r", "u"]
 
 
 def test_config_rejects_relative_vault_and_fancy_vocab(tmp_path, capsys):
@@ -1419,3 +1440,162 @@ def test_config_rejects_relative_vault_and_fancy_vocab(tmp_path, capsys):
     cfg.write_text(cfg.read_text().replace('"work"]', '"work: now"]'))
     rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
     assert rc == 2 and "plain words" in err
+
+
+# ---- gaps from the Phase 3b QA pass ----------------------------------------------
+def test_cli_runs_under_isolated_mode_from_elsewhere(tmp_path):
+    script = Path(pf.__file__).resolve()
+    r = subprocess.run([sys.executable, "-I", str(script), "--help"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0 and "set-status" in r.stdout
+
+
+def test_lint_status_and_area_missing_and_malformed_keys(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Bare", "---\ntype: project\n---\n")
+    write_leaf(vault, "Dup", LEAF_OK.replace("area: personal\n", "area: personal\narea: work\n"))
+    write_leaf(vault, "Map", LEAF_OK.replace("repos: []", "repos:\n  - path: /x"))
+    rc, out, _ = lint(cfg, capsys)
+    f = findings(out)
+    assert ["ERROR", "Project - Bare", "schema", "status missing"] in f
+    assert ["ERROR", "Project - Bare", "schema", "area missing"] in f
+    assert any(r[1] == "Project - Dup" and "appears 2 times" in r[3] for r in f)
+    assert sum(1 for r in f if r[1] == "Project - Dup" and "appears 2 times" in r[3]) == 1
+    assert any(r[1] == "Project - Map" and "nested lists or mappings" in r[3] for r in f)
+
+
+def test_register_blanks_a_malformed_key_with_one_warning(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    page = vault / "Notes/Projects/Project - Second.md"
+    page.write_text(page.read_text().replace("repos: []", 'repos: []\ngoal: "a"\ngoal: "b"'))
+    rc, out, err = run(cfg, "register", capsys=capsys)
+    assert rc == 0 and err.count("goal left empty") == 1
+    row = next(ln for ln in out.splitlines() if "[[Project - Second]]" in ln)
+    assert "| a |" not in row and "| b |" not in row
+
+
+def test_last_touched_stops_at_the_next_heading(tmp_path, capsys):
+    vault, cfg = register_fixture(tmp_path)
+    page = vault / "Notes/Projects/Project - Second.md"
+    page.write_text(page.read_text() + "\n## Inputs\n\n- 2026-01-05 · old\n\n## Decisions\n\n- 2026-09-09 · not an input\n")
+    os.utime(page, (0, 1700000000))
+    rc, out, _ = run(cfg, "register", capsys=capsys)
+    row = next(ln for ln in out.splitlines() if "[[Project - Second]]" in ln)
+    assert "| 2026-01-05 |" in row
+
+
+def test_single_inline_repo_and_md_suffix_argument(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    repo = make_repo(tmp_path, "solo", '---\nname: solo\nvault_pages:\n  - "[[Project - Example]]"\n---\n')
+    write_leaf(vault, "Example", LEAF_OK.replace("repos: []", f"repos: {repo}"))
+    (vault / "Notes/Projects/Program - Platform.md").unlink()
+    write_leaf(vault, "Second", LEAF_OK)
+    rc, out, _ = lint(cfg, capsys)
+    assert rc == 0, out
+    rc, _, err = run(cfg, "set-status", "Project - Example.md", "paused", "--reason", "r", capsys=capsys)
+    assert rc == 0
+
+
+def test_set_program_cycle_two_levels_deep(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Notes/Projects/Program - Mid.md").write_text(PROGRAM.replace("Tooling", "Mid").replace("area: personal", 'area: personal\nprogram: "[[Program - Tooling]]"'))
+    (vault / "Notes/Projects/Program - Platform.md").write_text(PROGRAM.replace("Tooling", "Platform").replace("area: personal", 'area: personal\nprogram: "[[Program - Mid]]"'))
+    rc, _, err = run(cfg, "set-program", "Program - Tooling", "Program - Platform", "--reason", "r", capsys=capsys)
+    assert rc == 2 and "program cycle" in err and "Program - Mid" in err
+
+
+def test_archive_with_a_copy_already_in_the_archive_is_ambiguous(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    (vault / "Notes/Projects/Archived/Project - Example.md").write_text("stray copy\n")
+    rc, _, err = run(cfg, "archive", "Example", "--reason", "r", capsys=capsys)
+    assert rc == 2 and "matches more than one page" in err
+
+
+def test_unreadable_or_missing_projects_dir(tmp_path, capsys, monkeypatch):
+    vault, cfg = make_vault(tmp_path)
+    monkeypatch.setattr(pc.os, "listdir", lambda p: (_ for _ in ()).throw(PermissionError("denied")))
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", capsys=capsys)
+    assert rc == 4 and "Full Disk Access" in err
+    monkeypatch.undo()
+    shutil.rmtree(vault / "Notes/Projects")
+    rc, _, err = run(cfg, "lint", capsys=capsys)
+    assert rc == 2 and "does not exist" in err
+
+
+def test_history_heading_without_table_variants(tmp_path):
+    p = tmp_path / "x.md"
+    p.write_text("---\ntype: project\n---\n\n# T\n\n## Status history\nSome intro text\n\n## Next\n")
+    page = pc.Page.read(p)
+    pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
+    text = page.render()
+    assert "## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | f | t | r | b |\n\nSome intro text" in text
+    p.write_text("---\ntype: project\n---\n\n# T\n\n## Status history")
+    page = pc.Page.read(p)
+    pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
+    assert page.render().endswith("## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | f | t | r | b |")
+
+
+def test_git_missing_is_exit_5(tmp_path, capsys, monkeypatch):
+    vault, cfg = make_vault(tmp_path, git=True)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+    (tmp_path / "empty-bin").mkdir()
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 5 and "git is not installed" in err and page_text(vault) == PAGE
+
+
+def test_staged_then_reverted_page_still_gets_a_tag(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path, git=True)
+    page = vault / "Notes/Projects/Project - Example.md"
+    page.write_text(PAGE + "\nx\n")
+    subprocess.run(["git", "--git-dir", str(tmp_path / "mirror.git"), "--work-tree", str(vault), "add", "--", "Notes/Projects/Project - Example.md"], check=True, env=git_env())
+    page.write_text(PAGE)   # index differs from HEAD, work tree matches HEAD
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 0 and "restore point: tag" in err
+    assert mirror_git(tmp_path, "rev-list", "--count", "HEAD").strip() == "1"
+
+
+def test_unchanged_value_path_still_validates(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    write_leaf(vault, "Example", PAGE.replace("status: active", "status: wip"))
+    before = page_text(vault)
+    for args in (("set-status", "Example", "wip"), ("set-status", "Example", ""), ("set-milestone", "Example", ""), ("set-area", "Example", "hobby")):
+        rc, _, err = run(cfg, *args, "--reason", "r", "--apply", capsys=capsys)
+        assert rc == 2, (args, err)
+    assert page_text(vault) == before
+    write_leaf(vault, "Example", PAGE.replace("status: active", "status: active\nstatus_since: soon"))
+    rc, _, _ = run(cfg, "set-status", "Example", "active", "--reason", "r", "--apply", capsys=capsys)
+    fm = page_text(vault).split("\n---\n", 1)[0]
+    assert rc == 0 and "status_since: soon" not in fm and fm.count("status_since:") == 1
+
+
+def test_config_symlink_escape_with_two_missing_components(tmp_path):
+    vault, cfg_path = make_vault(tmp_path)
+    (vault / "escape").symlink_to(tmp_path / "outside")
+    (tmp_path / "outside").mkdir()
+    text = cfg_path.read_text().replace('register_page = "Notes/Projects/Project Portfolio.md"', 'register_page = "escape/newsub/Portfolio.md"')
+    assert text != cfg_path.read_text()
+    cfg_path.write_text(text)
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.load_config(cfg_path)
+    assert e.value.code == 2 and "outside the vault" in str(e.value)
+
+
+def test_flow_list_apostrophe_inside_token_and_mismatched_brackets(tmp_path):
+    p = tmp_path / "x.md"
+    p.write_text("---\ntype: project\nrepos: [/Users/o'a/r1, /Users/o'b/r2]\n---\n")
+    assert pc.Page.read(p).get_list("repos") == ["/Users/o'a/r1", "/Users/o'b/r2"]
+    p.write_text("---\ntype: project\nrepos: [a}\n---\n")
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.Page.read(p).get_list("repos")
+    assert "x: repos:" in str(e.value) and "without a matching opener" in str(e.value)
+
+
+def test_set_status_archived_with_spaces_is_still_refused(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    rc, _, err = run(cfg, "set-status", "Example", " archived ", "--reason", "r", capsys=capsys)
+    assert rc == 2 and "archive" in err
+
+
+def test_today_rejects_iso_week_dates(tmp_path, capsys):
+    vault, cfg = make_vault(tmp_path)
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--reason", "r", "--today", "2026-W01-1", capsys=capsys)
+    assert rc == 2 and "YYYY-MM-DD" in err

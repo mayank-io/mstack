@@ -1,5 +1,5 @@
-# project-portfolio: per-user configuration. Copy to ~/.mstack/project-portfolio/config.toml
-# and fill in the values for your vault. Every key is required; a missing one stops the command.
+# project-portfolio: per-user configuration, seeded to ~/.mstack/project-portfolio/config.toml by ccimprove:setup-config.
+# Fill in vault.path (and vault.git_dir if you keep a mirror). Every key is required; a missing one stops the command.
 
 [vault]
 path = "/absolute/path/to/your/vault"
