@@ -46,13 +46,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))   # sibling modules, al
 from portfolio_core import (  # noqa: E402
     DEFAULT_CONFIG, Change, Config, MirrorLock, Page, PortfolioError, escape_cell, find_page, format_history_row, format_wikilink,
     format_yaml_scalar, insert_daily_line, insert_history_row, load_config, newest_history_row, parse_link_target, read_exact,
-    reject_control_chars, tag_mirror, validate_git_dir, verify_unchanged, write_changes,
+    reject_control_chars, resolve_daily_note_path, tag_mirror, validate_git_dir, verify_unchanged, write_changes,
 )
 from portfolio_report import lint_vault, parse_date, plan_register  # noqa: E402
-
-
-def resolve_daily_note_path(cfg: Config, today: str) -> Path:
-    return cfg.vault / cfg.daily_notes_dir / f"{today}.md"
 
 
 def apply_transition(cfg: Config, page: Page, field_name: str, new: str, reason: str, by: str, today: str) -> tuple[str, str]:

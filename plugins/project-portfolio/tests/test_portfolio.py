@@ -1609,3 +1609,10 @@ def test_new_history_table_goes_before_notes_or_at_the_end(tmp_path):
     page = pc.Page.read(p)
     pc.insert_history_row(page, "## Status history", "| d | f | t | r | b |")
     assert page.render().endswith("body\n\n## Status history\n\n| Date | From | To | Reason | By |\n|---|---|---|---|---|\n| d | f | t | r | b |")
+
+
+def test_malformed_triage_section_stops_every_command(tmp_path):
+    """One config, validated once: a bad [triage] table exits 2 for the M1 commands too."""
+    _, cfg = make_vault(tmp_path)
+    cfg.write_text(cfg.read_text() + '\n[triage]\nbogus = 1\n')
+    assert pf.main(["--config", str(cfg), "lint"]) == 2

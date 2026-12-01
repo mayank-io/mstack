@@ -21,3 +21,14 @@ statuses = ["active", "paused", "icebox", "completed", "archived"]
 areas = ["personal", "family", "work"]
 history_heading = "## Status history"
 inputs_heading = "## Inputs"
+
+# Optional. Capture triage (project-portfolio:triage): every key below has this default when absent.
+# type_aliases adds words to the built-in ones (clip; idea; bizidea, biz idea, business idea; lesson, lesson learned;
+# todo, to do, to-do, task); a word may belong to one type only and may not be an area name or "drop". Directories are relative to the vault.
+[triage]
+type_aliases = { todo = [], idea = [], clip = [], lesson = [], bizidea = [] }
+tasks_dir = "Notes/Projects/Tasks"
+ideas_dir = "Notes/Projects/Ideas"
+lessons_dir = "Notes/Projects/Lessons"
+biz_ideas_dir = "Notes"
+daily_template = "Templates/Daily Note Template.md"

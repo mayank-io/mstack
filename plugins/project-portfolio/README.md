@@ -72,6 +72,22 @@ One finding per stdout line, `ERROR | <page> | <check> | <message>` or `WARN | .
 
 `register` renders one table per area (vocab order, then `unclassified`): programs as header rows with their leaves indented by `↳`, then leaves with no program; within a group, statuses in vocab order. Columns: Area, Program, Project, Status, Page, Repos, Beads, Goal, Current milestone, Last touched, Revive when. `Last touched` is the newest of the page's modification date, the newest commit across the page's `repos:` that exist on this machine, and the last dated `- YYYY-MM-DD` line under `vocab.inputs_heading`; all dates are local, like `status_since`. `Beads` comes from `PROJECT.md`. Dry-run prints the diff; `--apply` writes the one generated page atomically (no mirror tag: a generated page needs no restore point). `register` refuses to overwrite a page it did not generate (exit 4); a dry-run still renders when pages are duplicated or unreadable, with the findings on stderr, but `--apply` then refuses (exit 2, naming the pages) unless `--force` is given; programs caught in a cycle are listed as roots with a warning. A run whose only difference is the generation date is a no-op: stdout stays empty, stderr says `register: no change`, exit 0.
 
+## Triage: `triage.py`
+
+`triage.py` is the deterministic half of capture triage: grammar, resolver, router and daily-line logger. A worker (outside this plugin) feeds it one capture and files the result; the skill `project-portfolio:triage` runs it by hand.
+
+| Subcommand | Does | Writes |
+|---|---|---|
+| `parse --subject S [--body-file F] [--attachment [NAME]]` | first line → `{type, scope, tags, title, url, body_clip, error}` | nothing |
+| `parse --correction --body-file F` | a reply's first unquoted line → `{mode: none\|drop\|type\|line\|error\|scope, value, scope}`; `drop` only for `drop`, `drop it`, `drop this` | nothing |
+| `resolve SCOPE` | area, or a `type: project\|program` page by basename (with or without prefix) or `aliases`, case-insensitive → `{kind, page, area, status, error}` | nothing |
+| `route --subject S …` | parse + resolve + the routing matrix → adds `held_reason, target_page, target_dir, needs_browser, icebox` | nothing |
+| `log --kind K --note N [--target T] --item ID [--by B] [--today D]`, or `--held REASON` | `- capture \| [[N]] \| K → [[T]] \| item ID \| B` (or `- capture \| held \| K \| REASON \| item ID \| B`) under `vault.daily_notes_heading`, creating the day's note from `triage.daily_template` when missing (the heading is appended when the template lacks it; no template → exit 4, never a made-up note); one atomic write; idempotent on the exact line within the day; note, target and by may not carry control characters, `\|`, `[[` or `]]`, while the held reason is made safe (brackets unpaired, `\|` escaped); `clip` only with `--held` | the daily note |
+
+Routing: a `todo` with no program or project is held; every other type files with the area recorded when only an area was given (a leaf without an `area` takes its program's). Archived and completed targets hold, as does a matched page with a malformed `status`, `area` or `type` key or a duplicated basename; an icebox target routes with `icebox: true`. A clip with a URL sets `needs_browser: true`. `route` carries a `held_code` (`no_type`, `empty_title`, `extra_word`, `clip_without_content`, `unknown_scope`, `ambiguous_scope`, `archived_target`, `completed_target`, `page_fault`, `todo_needs_target`) for callers to branch on, and `has_attachment`. The separator is the first `:` outside a URL and `10:30`, or the first `.` that ends a word other than an abbreviation (`Dr.`, `e.g.`). Exit codes: 0, 2 (arguments or config), 4 (`log` could not write; no file is left behind), 9.
+
+Optional `[triage]` keys (defaults shown in `config-defaults/config.toml`): `type_aliases` (extra words per type, added to the defaults; a word belongs to one type and may not be an area name or `drop`), `tasks_dir`, `ideas_dir`, `lessons_dir`, `biz_ideas_dir`, `daily_template`. The table is validated with the rest of the config, so a bad key stops every command.
+
 ## Repo contract: `PROJECT.md`
 
 ```markdown
@@ -104,6 +120,7 @@ beads: my-repo   # optional
 | `scripts/portfolio.py` | the CLI: argument parsing, the transitions (`set-*`, `archive`) and `main` |
 | `scripts/portfolio_core.py` | config, frontmatter pages, history table, daily note, mirror lock, git, the all-or-none writer |
 | `scripts/portfolio_report.py` | the page inventory, `lint` and `register` |
+| `scripts/triage.py` | capture grammar, resolver, router and the `capture` daily line (see Triage) |
 
 The modules import each other by name; `portfolio.py` puts its own directory on `sys.path`, so it also runs under `python3 -I`. A job that wants the reports without the CLI adds `scripts/` to `sys.path`, imports `portfolio_report`, and passes the `Change` that `plan_register` returns to `portfolio_core.write_changes` to write it.
 

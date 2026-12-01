@@ -24,6 +24,24 @@ REQUIRED_KEYS = {
     "vocab": ["statuses", "areas", "history_heading", "inputs_heading"],
 }
 PAGE_TYPES = ("project", "program")
+# [triage] is optional: these defaults apply when the section or a key is absent. The user's file adds private aliases.
+TRIAGE_DEFAULTS = {
+    "type_aliases": {
+        "clip": ["clip"],
+        "idea": ["idea"],
+        "bizidea": ["bizidea", "biz idea", "business idea"],
+        "lesson": ["lesson", "lesson learned"],
+        "todo": ["todo", "to do", "to-do", "task"],
+    },
+    "tasks_dir": "Notes/Projects/Tasks",
+    "ideas_dir": "Notes/Projects/Ideas",
+    "lessons_dir": "Notes/Projects/Lessons",
+    "biz_ideas_dir": "Notes",
+    "daily_template": "Templates/Daily Note Template.md",
+}
+CAPTURE_TYPES = tuple(TRIAGE_DEFAULTS["type_aliases"])
+TRIAGE_PATH_KEYS = ("tasks_dir", "ideas_dir", "lessons_dir", "biz_ideas_dir", "daily_template")
+RESERVED_ALIAS_WORDS = ("drop",)   # a correction's first word; an alias could never be typed
 UMASK = os.umask(0)
 os.umask(UMASK)   # read the process umask once; mkstemp creates 0600 files, new pages should match touch(1)
 BOM = "﻿"
@@ -46,6 +64,16 @@ def escape_cell(s: str) -> str:
 
 # ---------------------------------------------------------------- config ----
 @dataclass
+class TriageConfig:
+    type_aliases: dict[str, list[str]]
+    tasks_dir: str
+    ideas_dir: str
+    lessons_dir: str
+    biz_ideas_dir: str
+    daily_template: str
+
+
+@dataclass
 class Config:
     vault: Path
     git_dir: str
@@ -60,6 +88,7 @@ class Config:
     areas: list[str]
     history_heading: str
     inputs_heading: str
+    triage: TriageConfig = field(default_factory=lambda: load_triage_section({}))
 
     @property
     def projects(self) -> Path:
@@ -68,6 +97,47 @@ class Config:
     @property
     def archived(self) -> Path:
         return self.vault / self.archived_dir
+
+
+def load_triage_section(data: dict, areas: list[str] = ()) -> TriageConfig:
+    """The optional ``[triage]`` table merged over TRIAGE_DEFAULTS; aliases are lower-cased plain words that shadow no area and no reserved word."""
+    if not isinstance(data, dict):
+        raise PortfolioError(2, "config [triage] must be a table")
+    unknown = set(data) - set(TRIAGE_DEFAULTS)
+    if unknown:
+        raise PortfolioError(2, f"config [triage] has unknown keys: {', '.join(sorted(unknown))}")
+    dirs = {}
+    for name in TRIAGE_PATH_KEYS:
+        val = data.get(name, TRIAGE_DEFAULTS[name])
+        parts = Path(val).parts if isinstance(val, str) else ()
+        if not isinstance(val, str) or not parts or Path(val).is_absolute() or ".." in parts:
+            raise PortfolioError(2, f"config triage.{name} must be a relative path inside the vault without '..', got {val!r}")
+        dirs[name] = val
+    aliases_in = data.get("type_aliases", {})
+    if not isinstance(aliases_in, dict):
+        raise PortfolioError(2, "config triage.type_aliases must be a table of type -> list of words")
+    aliases: dict[str, list[str]] = {t: list(v) for t, v in TRIAGE_DEFAULTS["type_aliases"].items()}
+    for t, words in aliases_in.items():
+        if t not in CAPTURE_TYPES:
+            raise PortfolioError(2, f"config triage.type_aliases names unknown type {t!r}; types are {', '.join(CAPTURE_TYPES)}")
+        if not isinstance(words, list) or not all(isinstance(w, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]*", w) for w in words):
+            raise PortfolioError(2, f"config triage.type_aliases.{t} must be a list of plain words")
+        for w in words:
+            if w.casefold() in {a.casefold() for a in areas} or w.casefold() in RESERVED_ALIAS_WORDS:
+                raise PortfolioError(2, f"config triage.type_aliases.{t}: {w!r} is an area name or a reserved word and cannot be a type alias")
+            if w.casefold() not in aliases[t]:
+                aliases[t].append(w.casefold())
+    seen: dict[str, str] = {}
+    for t, words in aliases.items():
+        for w in words:
+            if w in seen and seen[w] != t:
+                raise PortfolioError(2, f"config triage.type_aliases: {w!r} is listed under both {seen[w]} and {t}")
+            seen[w] = t
+    return TriageConfig(aliases, dirs["tasks_dir"], dirs["ideas_dir"], dirs["lessons_dir"], dirs["biz_ideas_dir"], dirs["daily_template"])
+
+
+def resolve_daily_note_path(cfg: Config, today: str) -> Path:
+    return cfg.vault / cfg.daily_notes_dir / f"{today}.md"
 
 
 def load_config(path: Path) -> Config:
@@ -115,9 +185,13 @@ def load_config(path: Path) -> Config:
             raise PortfolioError(2, f"vocab.{name} must be a list of plain words (letters, digits, space, _ . / -), written unquoted into YAML")
     if "archived" not in voc["statuses"]:
         raise PortfolioError(2, "vocab.statuses must include 'archived' (used by the archive command)")
+    triage = load_triage_section(data.get("triage", {}), list(voc["areas"]))
+    for name in TRIAGE_PATH_KEYS:
+        if not (vault / getattr(triage, name)).resolve().is_relative_to(root):
+            raise PortfolioError(2, f"config triage.{name} resolves outside the vault (symlink?): {getattr(triage, name)!r}")
     return Config(vault, str(v["git_dir"]), v["projects_dir"], v["archived_dir"], v["daily_notes_dir"],
                   v["daily_notes_heading"], v["register_page"], p["project_prefix"], p["program_prefix"],
-                  list(voc["statuses"]), list(voc["areas"]), voc["history_heading"], voc["inputs_heading"])
+                  list(voc["statuses"]), list(voc["areas"]), voc["history_heading"], voc["inputs_heading"], triage)
 
 
 # ------------------------------------------------------------------ text ----
