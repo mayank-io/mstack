@@ -33,8 +33,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # sibling modules, also under python -I / -P
 
 from portfolio_core import (  # noqa: E402
-    CAPTURE_TYPES, DEFAULT_CONFIG, Change, Config, PortfolioError, insert_daily_line, load_config, parse_link_target, read_exact,
-    reject_control_chars, resolve_daily_note_path, write_changes,
+    CAPTURE_TYPES, DEFAULT_CONFIG, Change, Config, PortfolioError, ensure_daily_note, insert_daily_line, load_config, parse_link_target,
+    reject_control_chars, write_changes,
 )
 from portfolio_report import collect_pages  # noqa: E402
 
@@ -54,7 +54,7 @@ REASON_LIMIT = 80
 NO_TYPE, EMPTY_TITLE, EXTRA_WORD, CLIP_EMPTY = "no_type", "empty_title", "extra_word", "clip_without_content"
 UNKNOWN_SCOPE, AMBIGUOUS_SCOPE, ARCHIVED, COMPLETED, PAGE_FAULT, TODO_TARGET = "unknown_scope", "ambiguous_scope", "archived_target", "completed_target", "page_fault", "todo_needs_target"
 HELD_CODES = (NO_TYPE, EMPTY_TITLE, EXTRA_WORD, CLIP_EMPTY, UNKNOWN_SCOPE, AMBIGUOUS_SCOPE, ARCHIVED, COMPLETED, PAGE_FAULT, TODO_TARGET)
-QUOTE_HEADER_RX = re.compile(r"^(On .{0,200}wrote:|-{2,}\s*Original Message\s*-{2,}|From:\s.+)$", re.I)
+QUOTE_HEADER_RX = re.compile(r"^(On .{0,200}wrote:|-{2,}\s*Original Message\s*-{2,}|From:\s.+|_{20,})$", re.I)   # the last is Outlook's reply separator, 32 underscores above its From: block; a short rule the user typed is text
 SIGNATURE_RX = re.compile(r"^(-- ?|Sent from my .+)$")
 FIELD_FORBIDDEN_RX = re.compile(r"\||\[\[|\]\]")
 
@@ -505,23 +505,16 @@ def log(cfg: Config, kind: str | None, note: str | None, target: str | None, ite
     """Write the capture line under the daily note's configured heading; create the note from the template when missing.
 
     Idempotent on the exact line within the day: the same line twice is written once. A different line for the same item
-    (held, then filed; an amend) is appended. One atomic write, so a failure leaves no half-made note.
+    (held, then filed; an amend) is appended. One atomic write, so a failure leaves no half-made note. The write base comes from
+    ``portfolio_core.ensure_daily_note``, the same one the weekly agent and the decisions use: the file, or the template with the
+    date filled and the heading appended when the template lacks it outside fences.
     """
-    path = resolve_daily_note_path(cfg, today)
+    daily = ensure_daily_note(cfg, today)
     line = format_capture_line(kind, note, target, item_id, by, held_reason)
-    if path.exists():
-        before = read_exact(path)
-        if any(ln.rstrip("\r") == line for ln in before.split("\n")):
-            return line
-    else:
-        template = cfg.vault / cfg.triage.daily_template
-        if not template.is_file():   # never a made-up note: a skeleton would silently replace the day's sections
-            raise PortfolioError(4, f"daily note {path.name} does not exist and the template is missing: {template} (triage.daily_template)")
-        before = read_exact(template).lstrip("\ufeff").replace("{{date}}", today)
-        if cfg.daily_notes_heading not in (ln.rstrip("\r") for ln in before.split("\n")):
-            before = before.rstrip("\n") + f"\n\n{cfg.daily_notes_heading}\n"
-    after = insert_daily_line(before, cfg.daily_notes_heading, line)
-    write_changes([Change(path, before if path.exists() else "", after)])
+    if daily.before is not None and any(ln.rstrip("\r") == line for ln in daily.before.split("\n")):
+        return line
+    after = insert_daily_line(daily.text, cfg.daily_notes_heading, line)
+    write_changes([Change(daily.path, daily.before, after)])
     return line
 
 

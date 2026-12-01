@@ -1427,6 +1427,21 @@ def test_tag_mirror_snapshots_untracked_files_and_tolerates_reverted_staging(tmp
     assert "Daily Notes/" in mirror_git(tmp_path, "show", "--name-only", "--format=", tag)
 
 
+def test_mirror_git_never_runs_the_repos_fsmonitor(tmp_path, capsys):
+    """core.fsmonitor names a program git runs on status and add; the mirror's own config must not get to choose one."""
+    vault, cfg = make_vault(tmp_path, git=True)
+    gd = tmp_path / "mirror.git"
+    marker = tmp_path / "ran"
+    hook = tmp_path / "fake-fsmonitor"
+    hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nprintf '/'\nexit 0\n")
+    hook.chmod(0o755)
+    subprocess.run(["git", "--git-dir", str(gd), "config", "core.fsmonitor", str(hook)], check=True, env=git_env())
+    rc, _, err = run(cfg, "set-status", "Example", "paused", "--revive-when", "2027-01-15", "--reason", "r", "--apply", capsys=capsys)
+    assert rc == 0 and "tag " in err and not marker.exists()
+    subprocess.run(["git", "--git-dir", str(gd), "--work-tree", str(vault), "status", "--porcelain"], check=True, capture_output=True, env=git_env())
+    assert marker.exists()   # the same config does run it for a plain git: the override is what stopped it above
+
+
 def test_split_row_handles_escaped_backslash_before_pipe():
     row = pc.format_history_row("d", "status", "a\\", "b", "r", "u")
     assert pc.split_row(row) == ["d", "status: a\\", "status: b", "r", "u"]
@@ -1799,6 +1814,25 @@ def test_ensure_daily_note_missing_comes_from_the_template(tmp_path):
     (vault / "Templates/Daily Note Template.md").write_text("\ufeff---\ntags: [daily]\ndate: {{date}}\n---\n## Notes\n\n## Tomorrow\n")
     d = pc.ensure_daily_note(load(cfg), TODAY)
     assert d.before is None and f"date: {TODAY}" in d.text and not d.text.startswith("\ufeff")
+
+
+def test_ensure_daily_note_refuses_a_symlinked_note_or_template(tmp_path):
+    """is_file follows links, so the symlink check comes first: a link at the note's path is exit 4 even when it points at a real file."""
+    vault, cfg = make_vault(tmp_path)
+    note = vault / "Daily Notes" / f"{TODAY}.md"
+    outside = tmp_path / "outside.md"
+    outside.write_text("## Notes\n")
+    note.unlink()
+    note.symlink_to(outside)
+    with pytest.raises(pc.PortfolioError) as e:
+        pc.ensure_daily_note(load(cfg), TODAY)
+    assert e.value.code == 4 and "symlink" in str(e.value)
+    note.unlink()
+    (vault / "Templates").mkdir()
+    (vault / "Templates/Daily Note Template.md").symlink_to(outside)   # a template that resolves outside the vault is refused by load_config (exit 2)
+    with pytest.raises(pc.PortfolioError) as e:
+        load(cfg)
+    assert e.value.code == 2 and "outside the vault" in str(e.value)
 
 
 def test_ensure_daily_note_template_without_heading_gets_it_in_its_own_eol(tmp_path):

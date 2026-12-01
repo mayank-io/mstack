@@ -272,6 +272,8 @@ def test_strip_reply_drops_quote_and_signature():
     assert tr.strip_reply("alpha\n\nOn Mon, Dec 1, 2026 at 9:00 AM Portfolio\n<q@example.com> wrote:\n> q") == "alpha"
     assert tr.strip_reply("beta\n-----Original Message-----\nFrom: x") == "beta"
     assert tr.strip_reply("beta\n\nFrom: P <q@x>\nSent: Mon") == "beta"
+    assert tr.strip_reply("beta\n\n________________________________\nFrom: P <q@x>\nSent: Mon\n> q") == "beta"   # Outlook's separator above its From: block
+    assert tr.strip_reply("task done\n" + "_" * 20 + "\nmore") == "task done" and tr.strip_reply("a_b\n" + "_" * 19 + "\nkept") == "a_b\n" + "_" * 19 + "\nkept"   # twenty underscores or more; a shorter rule is text
     assert tr.strip_reply("On second thought, beta\nOn Mon, Dec 1, 2026 at 9:00 AM P <q@x> wrote:\n> q") == "On second thought, beta"
 
 
@@ -554,14 +556,23 @@ def test_log_missing_template_exits_4_and_writes_no_skeleton(tmp_path):
     assert not (cfg.vault / "Daily Notes" / "2026-12-06.md").exists()
 
 
-def test_log_fenced_heading_in_template_exits_4_and_leaves_no_file(tmp_path):
+def test_log_fenced_heading_in_template_gets_a_real_one(tmp_path):
+    """A heading inside a fence is not a heading: ensure_daily_note appends a real one (the same base the weekly agent writes into), so the line lands."""
     _, c = make_vault(tmp_path, daily=False)
     cfg = pc.load_config(c)
     (cfg.vault / "Templates/Daily Note Template.md").write_text("---\ntags: [daily]\n---\n```\n## Notes\n```\n")
+    tr.log(cfg, "idea", "T", None, 4, "triage", today="2026-12-05")
+    text = (cfg.vault / "Daily Notes" / "2026-12-05.md").read_text()
+    assert text.count("## Notes") == 2 and text.index("```\n## Notes\n```") < text.rindex("## Notes") < text.index("| item 4 |")
+
+
+def test_log_daily_note_path_that_is_not_a_file_exits_4(tmp_path):
+    _, c = make_vault(tmp_path, daily=False)
+    cfg = pc.load_config(c)
+    (cfg.vault / "Daily Notes" / "2026-12-07.md").mkdir()
     with pytest.raises(pc.PortfolioError) as e:
-        tr.log(cfg, "idea", "T", None, 4, "triage", today="2026-12-05")
-    assert e.value.code == 4
-    assert not (cfg.vault / "Daily Notes" / "2026-12-05.md").exists()
+        tr.log(cfg, "idea", "T", None, 4, "triage", today="2026-12-07")
+    assert e.value.code == 4 and "not a regular file" in str(e.value)
 
 
 

@@ -930,14 +930,16 @@ def ensure_daily_note(cfg: Config, today: str) -> DailyNote:
     frontmatter, so a line can always be inserted. Only ``{{date}}`` is filled; other template variables stay as written.
     """
     path = resolve_daily_note_path(cfg, today)
+    if path.is_symlink():   # before is_file, which follows links: a link at the note's path is never read or written through, wherever it points
+        raise PortfolioError(4, f"daily note path is a symlink, not a regular file: {path}")
     if path.is_file():
         before = read_exact(path)
         return DailyNote(path, before, before)
-    if path.exists() or path.is_symlink():
+    if path.exists():
         raise PortfolioError(4, f"daily note path is not a regular file: {path}")
     template = cfg.vault / cfg.triage.daily_template
-    if not template.is_file():
-        raise PortfolioError(4, f"daily note missing: {path}; and the template is missing too: {template} (triage.daily_template)")
+    if template.is_symlink() or not template.is_file():   # load_config already refuses a template that resolves outside the vault; a link planted since is refused here
+        raise PortfolioError(4, f"daily note missing: {path}; and the template is missing or a symlink: {template} (triage.daily_template)")
     text = read_exact(template).lstrip(BOM).replace("{{date}}", today)
     if not has_heading_outside_fences(text, cfg.daily_notes_heading):
         eol = detect_eol(text)
@@ -1101,7 +1103,7 @@ def scrubbed_git_env() -> dict[str, str]:
     """The environment for a git child: inherited git state removed, user and system config off."""
     env = {k: v for k, v in os.environ.items() if k not in GIT_ENV_SCRUB and not k.startswith("GIT_CONFIG_")}
     env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", LC_ALL="C",
-               GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null' 'tag.gpgSign=false' 'commit.gpgSign=false' 'log.showSignature=false' 'gpg.program=/usr/bin/false' 'gpg.ssh.program=/usr/bin/false'")
+               GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null' 'core.fsmonitor=false' 'tag.gpgSign=false' 'commit.gpgSign=false' 'log.showSignature=false' 'gpg.program=/usr/bin/false' 'gpg.ssh.program=/usr/bin/false'")
     return env
 
 
@@ -1193,7 +1195,7 @@ def write_changes(changes: list[Change]) -> None:
     """Re-check every source file, stage all temp files, then replace them; on failure put everything back."""
     for c in changes:
         if c.before == "" and not c.path.exists() and not c.path.is_symlink():
-            c.before = None   # the pre-M3 spelling of "did not exist" (triage.py still writes it): creation, exclusive
+            c.before = None   # the pre-M3 spelling of "did not exist" (older callers): creation, exclusive
     verify_unchanged(changes)
     staged: list[tuple[Path, Path]] = []
     try:
