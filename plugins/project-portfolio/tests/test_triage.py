@@ -667,6 +667,8 @@ def test_safe_reason_and_quote_leave_no_live_wikilink_and_escape_pipes():
     assert tr.safe_reason("[[[evil]]]") == "[evil]" and "[[" not in tr.safe_reason("[[[[x]]]]")
     assert tr.safe_reason("a\\|b") == "a\\\\\\|b"
     assert tr._quote("[[[Beta]]]") == "[Beta]"
+    assert tr.safe_reason("unknown scope '![x](https://evil/t.png)'") == "unknown scope '! [x] (https://evil/t.png)'"
+    assert tr.safe_reason("<img src=x>") == "‹img src=x›"
 
 
 def test_format_capture_line_rejects_blank_fields():

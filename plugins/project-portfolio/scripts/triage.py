@@ -347,9 +347,12 @@ def _quote(scope: str) -> str:
 
 
 def _unlink(s: str) -> str:
-    """No run of two or more brackets survives, so "[[[evil]]]" cannot leave a live wikilink behind."""
+    """Quoted capture text is rendered inert: no run of two brackets ("[[[evil]]]" would keep a live wikilink), no image or link
+    syntax ("![x](url)" would load a remote image when the daily note is opened), no HTML tags."""
     s = re.sub(r"\[{2,}", "[", s)
-    return re.sub(r"\]{2,}", "]", s)
+    s = re.sub(r"\]{2,}", "]", s)
+    s = s.replace("](", "] (").replace("![", "! [")
+    return s.replace("<", "‹").replace(">", "›")
 
 
 def _norm(s: str) -> str:
