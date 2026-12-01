@@ -1,0 +1,1513 @@
+"""The weekly report (M3): week math, data collection, deterministic rendering, proposals, model slots.
+
+One run of ``portfolio.py weekly`` collects a ``WeeklyData`` snapshot from the vault, the repos and an optional queue pack,
+freezes it as ``pack.json``, renders every section from it, and (with ``--apply``) writes ``Weekly YYYY-Www.md`` under the
+configured weekly dir, one daily-note line, the regenerated register and, last, the ledger that records the hash of every
+proposal line so a ticked box can be checked against it later. The report is deterministic first: a model's four fragments
+(``headline``, ``project_detail``, ``ideas_proposed``, ``next_week``) replace slot blocks, and ``--no-model`` leaves the
+deterministic text. Nothing here reads a decision; that is ``portfolio_decisions`` (phase 6c). Stdlib only.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Callable
+
+import unicodedata
+
+from portfolio_core import (
+    CONTROL_RX, DATED_LINE_RX, Change, Config, FenceTracker, MirrorLock, NoFrontmatter, Page, PortfolioError, _is_invisible, ensure_daily_note, escape_cell,
+    escape_untrusted, heading_level, insert_daily_line, iter_dated_lines, iter_history_rows, parse_date, parse_link_target,
+    read_exact, resolve_daily_note_path, run_git, scrubbed_git_env, tag_mirror, verify_unchanged, write_changes,
+)
+from portfolio_report import Finding, collect_pages, lint_vault, plan_register, resolve_repo
+
+DUE_HOUR = 18
+SLOT_NAMES = ("headline", "project_detail", "ideas_proposed", "next_week")
+SECTION_TITLES = {1: "Headline", 2: "Active projects", 3: "What moved", 4: "Blocked and waiting", 5: "Ideas review", 6: "Lessons",
+                  7: "Next week", 8: "Unrouted and program inbox", 9: "Hygiene", 11: "Icebox and completed", 10: "Decisions and overrides"}
+SECTION_ORDER = (1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 10)
+MARKER_RX = re.compile(r"^<!-- decisions (\d{4}-W\d{2}) ([0-9a-f]{16}) -->\s*$")
+SLOT_OPEN_RX = re.compile(r"^<!-- slot: (\w+) -->\s*$")
+SLOT_CLOSE_RX = re.compile(r"^<!-- /slot: (\w+) -->\s*$")
+CHECKBOX_RX = re.compile(r"^\s*([-*+•]|\d+[.)])\s+\[[ xX]\]")
+ANY_CHECKBOX_RX = re.compile(r"^\s*([-*+•]|\d+[.)])\s+\[[^\]]\]")   # Obsidian draws any one character in the brackets as a task
+CONTAINER_PREFIX_RX = re.compile(r"^\s{0,3}(?:>\s?|(?:[-*+•]|\d+[.)])\s+)")
+PACK_LIMIT = 400_000
+FRAGMENT_LIMIT = 4000
+EXCLUDED_REASONS = ("m1 migration", "(recorded; value unchanged)")
+EXCLUDED_COMMIT_RX = re.compile(r"^(portfolio: snapshot before|M1 Stream)")
+GIT_TIMEOUT = 20
+REPO_COMMIT_SUBJECTS = 40
+IDEA_EXCERPT_LINES = 30
+PACK_VERSION = 1
+PROMOTE_TARGETS = ("project", "repo-agents", "vault-agents", "memory")
+# Phase 6c sets this to the decisions grammar's recogniser so a model fragment can never carry a line the parser would read.
+GRAMMAR_HOOK: Callable[[str], bool] | None = None
+
+
+# ------------------------------------------------------------------ week ----
+@dataclass(frozen=True)
+class Week:
+    iso: str              # 2026-W49
+    monday: dt.date
+    sunday: dt.date
+    due: dt.datetime      # the Sunday at 18:00 local, naive
+
+    @property
+    def file_stem(self) -> str:
+        return f"Weekly {self.iso}"
+
+
+def week_of(day: dt.date) -> Week:
+    y, w, _ = day.isocalendar()
+    monday = dt.date.fromisocalendar(y, w, 1)
+    sunday = dt.date.fromisocalendar(y, w, 7)
+    return Week(f"{y}-W{w:02d}", monday, sunday, dt.datetime.combine(sunday, dt.time(DUE_HOUR, 0)))
+
+
+def parse_week(s: str) -> Week:
+    """``YYYY-Www`` to a Week; a week that does not exist in that ISO year is exit 2."""
+    m = re.fullmatch(r"(\d{4})-W(\d{2})", s.strip())
+    if not m:
+        raise PortfolioError(2, f"not a week: {s!r} (expected YYYY-Www)")
+    try:
+        monday = dt.date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
+    except ValueError:
+        raise PortfolioError(2, f"not a week: {s!r}")
+    return week_of(monday)
+
+
+def parse_now(s: str) -> dt.datetime:
+    try:
+        return dt.datetime.strptime(s.strip(), "%Y-%m-%dT%H:%M")
+    except ValueError:
+        raise PortfolioError(2, f"--now must be YYYY-MM-DDTHH:MM, got {s!r}")
+
+
+def report_week(now: dt.datetime) -> Week:
+    """The ISO week of the most recent Sunday whose 18:00 has passed."""
+    this = week_of(now.date())
+    if this.due <= now:
+        return this
+    return week_of(this.monday - dt.timedelta(days=1))
+
+
+def is_monthly_review(week: Week) -> bool:
+    """The first Sunday of a month closes that month: the report adds the icebox and completed review."""
+    return week.sunday.day <= 7
+
+
+# ------------------------------------------------------------------ data ----
+@dataclass
+class ProjectInfo:
+    name: str
+    type: str                  # project | program
+    status: str | None
+    area: str | None
+    program: str | None
+    milestone: str
+    goal: str
+    revive_when: str
+    status_since: str | None
+    repos: list[str]
+    aliases: list[str]
+    next_step: str             # first unchecked item under **Next steps:**, "" when none
+    waiting: str               # the **Waiting on you:** line, "" when none
+    path: str                  # vault-relative
+
+
+@dataclass
+class MoveRow:
+    page: str
+    date: str
+    field: str
+    old: str
+    new: str
+    reason: str
+    by: str
+
+
+@dataclass
+class InputLine:
+    page: str
+    date: str
+    text: str
+
+
+@dataclass
+class Commit:
+    short: str
+    date: str
+    subject: str
+
+
+@dataclass
+class CaptureLine:
+    date: str
+    cells: list[str]          # the cells after ``- capture |``
+
+
+@dataclass
+class IdeaInfo:
+    name: str
+    status: str
+    project: str
+    created: str | None
+    revive_when: str
+    promoted_to: str
+    path: str
+
+
+@dataclass
+class LessonInfo:
+    name: str
+    status: str
+    rule: str
+    promote_to: str
+    promoted_to: str
+    created: str | None
+    project: str
+    path: str
+
+
+@dataclass
+class TaskInfo:
+    name: str
+    status: str
+    project: str
+    project_status: str | None    # of the project page; None when unresolved
+    last_change: str              # YYYY-MM-DD
+    age_source: str               # commit | created | mtime
+    path: str
+
+
+@dataclass
+class IceboxEntry:
+    name: str
+    status: str
+    since: str                    # "YYYY-MM-DD" or "before YYYY-MM-DD" or ""
+    revive_when: str
+    tripped: bool                 # a YYYY-MM-DD in revive_when that has passed
+
+
+@dataclass
+class Proposal:
+    n: int
+    kind: str                     # idea | lesson | status | task | tasks
+    line: str                     # the decision line, as the grammar reads it (no checkbox, no number)
+    hash: str                     # sha256 of the normalised line
+
+
+@dataclass
+class WeeklyData:
+    week: str
+    monday: str
+    sunday: str
+    generated: str
+    monthly: bool
+    pack_version: int = PACK_VERSION
+    projects: list[ProjectInfo] = field(default_factory=list)
+    moved: list[MoveRow] = field(default_factory=list)
+    inputs: list[InputLine] = field(default_factory=list)
+    commits: dict[str, list[Commit]] = field(default_factory=dict)         # repo path -> commits in the week
+    repo_pages: dict[str, list[str]] = field(default_factory=dict)         # repo path -> pages listing it
+    repo_errors: list[str] = field(default_factory=list)
+    routed: list[CaptureLine] = field(default_factory=list)
+    held: list[CaptureLine] = field(default_factory=list)
+    ingests: list[str] = field(default_factory=list)
+    ideas: list[IdeaInfo] = field(default_factory=list)
+    lessons: list[LessonInfo] = field(default_factory=list)
+    stale_tasks: list[TaskInfo] = field(default_factory=list)
+    batch_tasks: dict[str, list[str]] = field(default_factory=dict)        # project -> frozen task paths
+    program_inbox: list[dict] = field(default_factory=list)                # {kind, name, program, status}
+    lint: list[str] = field(default_factory=list)
+    lint_total: int = 0
+    icebox: list[IceboxEntry] = field(default_factory=list)
+    completed: list[str] = field(default_factory=list)
+    revive_candidates: list[IceboxEntry] = field(default_factory=list)
+    queue: dict | None = None
+    decisions_pending: list = field(default_factory=list)                  # phase 6c
+    applied_since_last: list[str] = field(default_factory=list)            # phase 6c
+    excerpts: dict = field(default_factory=dict)
+    waiting: list[dict] = field(default_factory=list)                      # {page, text}
+    hygiene: list[str] = field(default_factory=list)
+    proposals: list[Proposal] = field(default_factory=list)
+    truncated: bool = False
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=1, ensure_ascii=False, sort_keys=True)
+
+    @classmethod
+    def from_json(cls, text: str) -> WeeklyData:
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise PortfolioError(2, f"pack is not valid JSON: {e}")
+        if not isinstance(raw, dict) or "week" not in raw:
+            raise PortfolioError(2, "pack is not a weekly pack (no week)")
+        if raw.get("pack_version", 1) != PACK_VERSION:
+            raise PortfolioError(2, f"pack version {raw.get('pack_version')!r} is not {PACK_VERSION}; re-collect")
+        typed = {"projects": ProjectInfo, "moved": MoveRow, "inputs": InputLine, "routed": CaptureLine, "held": CaptureLine, "ideas": IdeaInfo,
+                 "lessons": LessonInfo, "stale_tasks": TaskInfo, "icebox": IceboxEntry, "revive_candidates": IceboxEntry, "proposals": Proposal}
+
+        def build(klass, item):
+            if not isinstance(item, dict):
+                raise TypeError(f"{klass.__name__} entry is not an object")
+            obj = klass(**{k: v for k, v in item.items() if k in klass.__dataclass_fields__})   # unknown nested keys are dropped, missing ones fail
+            check_field_types(obj)
+            return obj
+
+        try:
+            kw: dict = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+            for key, klass in typed.items():
+                kw[key] = [build(klass, item) for item in kw.get(key, [])]
+            kw["commits"] = {k: [build(Commit, c) for c in v] for k, v in kw.get("commits", {}).items()}
+            for item in kw.get("waiting", []):
+                if not isinstance(item, dict) or set(item) < {"page", "text"} or not all(isinstance(v, str) for v in item.values()):
+                    raise TypeError("waiting entry needs page and text, as strings")
+            for item in kw.get("program_inbox", []):
+                if not isinstance(item, dict) or set(item) < {"kind", "name", "program", "status"} or not all(isinstance(v, str) for v in item.values()):
+                    raise TypeError("program_inbox entry needs kind, name, program and status, as strings")
+            if kw.get("queue") is not None:
+                validate_queue_pack(kw["queue"])
+            data = cls(**kw)
+            check_field_types(data, skip=("queue", "commits", "excerpts", "decisions_pending", "program_inbox", "waiting"))
+            for name in ("repo_pages", "batch_tasks"):
+                if not all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v) for k, v in getattr(data, name).items()):
+                    raise TypeError(f"{name} must map names to lists of strings")
+            if not isinstance(data.excerpts, dict) or not all(isinstance(x, dict) for x in data.decisions_pending):
+                raise TypeError("excerpts must be an object and decisions_pending a list of objects")
+        except (TypeError, AttributeError, ValueError) as e:
+            raise PortfolioError(2, f"pack has an unexpected shape: {e}")
+        week = parse_week(str(data.week))
+        if (data.monday, data.sunday) != (week.monday.isoformat(), week.sunday.isoformat()) or parse_date(data.generated) is None:
+            raise PortfolioError(2, "pack dates do not match its week")
+        # a proposal line is printed verbatim in §10, so a pack may not smuggle a line break, a comment or a control character
+        seen_n: set[int] = set()
+        for p in data.proposals:
+            if not is_safe_proposal_line(p.line) or not is_safe_proposal_line(p.kind):
+                raise PortfolioError(2, f"pack proposal {p.n} is not one safe line")
+            if p.n < 1 or p.n in seen_n:
+                raise PortfolioError(2, f"pack proposal numbers must be unique and positive (saw {p.n})")
+            seen_n.add(p.n)
+            p.hash = proposal_hash(p.line)
+        return data
+
+
+SIMPLE_TYPES = {"str": (str,), "int": (int,), "bool": (bool,), "str | None": (str, type(None)), "list[str]": (list,)}
+
+
+def check_field_types(obj, skip: tuple[str, ...] = ()) -> None:
+    """Every annotated scalar field of a dataclass read from a pack carries the declared type; a bool is never an int."""
+    for f in fields(obj):
+        if f.name in skip:
+            continue
+        ann = f.type if isinstance(f.type, str) else getattr(f.type, "__name__", str(f.type))
+        allowed = SIMPLE_TYPES.get(ann)
+        if allowed is None:
+            continue   # nested or generic: checked by the caller
+        value = getattr(obj, f.name)
+        if not isinstance(value, allowed) or (ann in ("int", "str") and isinstance(value, bool)):
+            raise TypeError(f"{type(obj).__name__}.{f.name} must be {ann}")
+        if ann == "list[str]" and not all(isinstance(x, str) for x in value):
+            raise TypeError(f"{type(obj).__name__}.{f.name} must be a list of strings")
+
+
+def is_in_week(d: dt.date | None, week: Week) -> bool:
+    return d is not None and week.monday <= d <= week.sunday
+
+
+def safe_get(page: Page, key: str, hygiene: list[str]) -> str | None:
+    try:
+        return page.get(key)
+    except PortfolioError as e:
+        hygiene.append(f"{page.basename}: {e}")
+        return None
+
+
+def safe_list(page: Page, key: str, hygiene: list[str]) -> list[str]:
+    try:
+        return page.get_list(key)
+    except PortfolioError as e:
+        hygiene.append(f"{page.basename}: {e}")
+        return []
+
+
+def section_lines(page: Page, heading: str) -> list[str]:
+    """Body lines under ``heading`` up to the next heading of the same or a higher level, fences respected for headings."""
+    idx = page.find_heading(heading)
+    if idx is None:
+        return []
+    level, fence, out = heading_level(heading), FenceTracker(), []
+    for ln in page.lines[idx + 1:]:
+        ln = ln.rstrip("\r")
+        if not fence.feed(ln):
+            lvl = heading_level(ln)
+            if lvl and lvl <= level:
+                break
+        out.append(ln)
+    return out
+
+
+CURRENT_STATE_HEADING = "## Current State & Next Steps"
+NEXT_STEP_RX = re.compile(r"^\s*- \[ \] (.+?)\s*$")
+WAITING_RX = re.compile(r"^\*\*Waiting on you:\*\*\s*(.*?)\s*$")
+
+
+def collect_projects(cfg: Config, data: WeeklyData) -> tuple[list[Page], dict[str, Page]]:
+    pages, _ = collect_pages(cfg)   # its findings (unreadable, duplicate) are lint's, reported once in §9 by lint_vault
+    by_name: dict[str, Page] = {}
+    for page in pages:
+        h: list[str] = []   # schema errors on project pages are lint findings; §9 shows them once through lint_vault
+        ptype = safe_get(page, "type", h) or "project"
+        body = section_lines(page, CURRENT_STATE_HEADING)
+        next_step = next((m.group(1) for ln in body if (m := NEXT_STEP_RX.match(ln))), "")
+        waiting = next((m.group(1) for ln in body if (m := WAITING_RX.match(ln))), "")
+        info = ProjectInfo(
+            name=page.basename, type=ptype, status=safe_get(page, "status", h), area=safe_get(page, "area", h),
+            program=parse_link_target(safe_get(page, "program", h)) or None, milestone=safe_get(page, "milestone", h) or "",
+            goal=safe_get(page, "goal", h) or "", revive_when=safe_get(page, "revive_when", h) or "",
+            status_since=safe_get(page, "status_since", h), repos=safe_list(page, "repos", h), aliases=safe_list(page, "aliases", h),
+            next_step=next_step, waiting=waiting, path=str(page.path.relative_to(cfg.vault)))
+        if info.type == "project" and info.area and info.area not in cfg.areas:
+            data.hygiene.append(f"{page.basename}: area {info.area!r} is not in vocab.areas; listed under unclassified")
+        data.projects.append(info)
+        by_name[page.basename] = page
+        if waiting:
+            data.waiting.append({"page": page.basename, "text": waiting})
+    return pages, by_name
+
+
+def is_reason_excluded(reason: str) -> bool:
+    r = reason.casefold()
+    return any(x in r for x in EXCLUDED_REASONS)
+
+
+def split_field(cell: str) -> tuple[str, str]:
+    """``field: value`` → (field, value); ``—`` and a missing value are empty."""
+    if ":" in cell:
+        f, v = cell.split(":", 1)
+        v = v.strip()
+        return f.strip(), "" if v in ("—", "-", "") else v
+    return "", "" if cell.strip() in ("—", "-") else cell.strip()
+
+
+def collect_moves_and_inputs(cfg: Config, pages: list[Page], week: Week, data: WeeklyData) -> None:
+    for page in pages:
+        for row in iter_history_rows(page, cfg.history_heading):
+            d = parse_date(row.get("date"))
+            if not is_in_week(d, week) or is_reason_excluded(row.get("reason", "")):
+                continue
+            f_from, v_from = split_field(row.get("from", ""))
+            f_to, v_to = split_field(row.get("to", ""))
+            if v_from == v_to:
+                continue
+            data.moved.append(MoveRow(page.basename, row["date"], f_to or f_from, v_from, v_to, row.get("reason", ""), row.get("by", "")))
+        malformed = 0
+        fence = FenceTracker()
+        for ln in section_lines(page, cfg.inputs_heading):
+            if fence.feed(ln):
+                continue
+            m = DATED_LINE_RX.match(ln)
+            if ln.startswith("- ") and ln.strip() != "-" and (m is None or parse_date(m.group(1)) is None):
+                malformed += 1
+        if malformed:
+            data.hygiene.append(f"{page.basename}: {malformed} undated line(s) under {cfg.inputs_heading}")
+        for d, text in iter_dated_lines(page, cfg.inputs_heading):
+            if is_in_week(d, week):
+                data.inputs.append(InputLine(page.basename, d.isoformat(), text))
+
+
+def git_run(args: list[str], cwd: Path, timeout: int = GIT_TIMEOUT) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["git", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", *args], cwd=str(cwd),
+                              capture_output=True, text=True, env=scrubbed_git_env(), timeout=timeout)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def collect_commits(week: Week, data: WeeklyData) -> None:
+    for info in data.projects:
+        for entry in info.repos:
+            repo = resolve_repo(entry)
+            if repo is None:
+                continue
+            key = str(repo)
+            data.repo_pages.setdefault(key, [])
+            if info.name not in data.repo_pages[key]:
+                data.repo_pages[key].append(info.name)
+    for key in sorted(data.repo_pages):
+        repo = Path(key)
+        if not repo.is_dir():
+            data.repo_errors.append(f"{key}: not a directory")
+            data.commits[key] = []
+            continue
+        top = git_run(["rev-parse", "--show-toplevel"], repo)
+        if top is None or top.returncode != 0:
+            data.repo_errors.append(f"{key}: not a git repo or git did not finish in {GIT_TIMEOUT}s")
+            data.commits[key] = []
+            continue
+        try:
+            if not Path(top.stdout.strip()).resolve() == repo.resolve():
+                data.repo_errors.append(f"{key}: inside another repo ({top.stdout.strip()})")
+                data.commits[key] = []
+                continue
+        except OSError as e:
+            data.repo_errors.append(f"{key}: {e}")
+            data.commits[key] = []
+            continue
+        r = git_run(["log", "--no-merges", "--no-show-signature", f"--after={week.monday.isoformat()}T00:00:00", f"--before={week.sunday.isoformat()}T23:59:59",
+                     "--date=format-local:%Y-%m-%d", "--format=%h%x09%cd%x09%s"], repo)
+        if r is None or r.returncode != 0:
+            data.repo_errors.append(f"{key}: git log failed or did not finish in {GIT_TIMEOUT}s")
+            data.commits[key] = []
+            continue
+        commits = []
+        for ln in r.stdout.splitlines():
+            parts = ln.split("\t", 2)
+            if len(parts) == 3 and parse_date(parts[1]) is not None and is_in_week(parse_date(parts[1]), week):
+                commits.append(Commit(parts[0], parts[1], parts[2]))
+        data.commits[key] = commits
+
+
+def collect_daily(cfg: Config, week: Week, data: WeeklyData) -> None:
+    for i in range(7):
+        day = week.monday + dt.timedelta(days=i)
+        path = resolve_daily_note_path(cfg, day.isoformat())
+        if not path.is_file():
+            continue
+        try:
+            text = read_exact(path)
+        except (OSError, PortfolioError) as e:
+            data.hygiene.append(f"{path.name}: unreadable: {e}")
+            continue
+        for ln in text.split("\n"):
+            ln = ln.rstrip("\r")
+            if ln.startswith("- capture | "):
+                cells = [c.strip() for c in ln[len("- capture | "):].split(" | ")]
+                (data.held if cells and cells[0] == "held" else data.routed).append(CaptureLine(day.isoformat(), cells))
+            elif ln.startswith("- ingest | "):
+                data.ingests.append(ln[len("- ingest | "):].strip())
+
+
+def iter_notes(cfg: Config, rel_dir: str, note_type: str, data: WeeklyData):
+    base = cfg.vault / rel_dir
+    if not base.is_dir():
+        return
+    try:
+        os.listdir(base)   # rglob swallows PermissionError and would read as "no notes"
+        paths = sorted(base.rglob("*.md"))
+    except OSError as e:
+        raise PortfolioError(4, f"cannot read {base}: {e} (Full Disk Access?)")
+    root = cfg.vault.resolve()
+    for path in paths:
+        if not path.resolve().is_relative_to(root):
+            continue   # a symlink out of the vault is not a note
+        try:
+            page = Page.read(path)
+        except NoFrontmatter:
+            continue
+        except (PortfolioError, OSError) as e:
+            data.hygiene.append(f"{path.relative_to(cfg.vault)}: {e}")
+            continue
+        try:
+            if page.get("type") != note_type:
+                continue
+        except PortfolioError as e:
+            data.hygiene.append(f"{page.basename}: {e}")
+            continue
+        yield page
+
+
+def collect_ideas(cfg: Config, week: Week, data: WeeklyData) -> None:
+    for page in iter_notes(cfg, cfg.triage.ideas_dir, "idea", data):
+        h = data.hygiene
+        status = safe_get(page, "status", h)
+        if not status:
+            status = "inbox"
+            h.append(f"{page.basename}: idea without status, read as inbox")
+        revive = safe_get(page, "revive_when", h) or ""
+        info = IdeaInfo(page.basename, status, parse_link_target(safe_get(page, "project", h)), safe_get(page, "created", h), revive,
+                        parse_link_target(safe_get(page, "promoted_to", h)), str(page.path.relative_to(cfg.vault)))
+        data.ideas.append(info)
+        if status == "parked":
+            d = parse_date(revive)
+            if d is not None and d <= week.sunday:
+                data.revive_candidates.append(IceboxEntry(page.basename, "parked idea", info.created or "", revive, True))
+
+
+def collect_lessons(cfg: Config, data: WeeklyData) -> None:
+    for page in iter_notes(cfg, cfg.triage.lessons_dir, "lesson", data):
+        h = data.hygiene
+        data.lessons.append(LessonInfo(page.basename, safe_get(page, "status", h) or "inbox", safe_get(page, "rule", h) or "",
+                                       safe_get(page, "promote_to", h) or "", parse_link_target(safe_get(page, "promoted_to", h)),
+                                       safe_get(page, "created", h), parse_link_target(safe_get(page, "project", h)), str(page.path.relative_to(cfg.vault))))
+
+
+def task_commit_dates(cfg: Config, git_dir: Path | None, data: WeeklyData) -> dict[str, dt.date]:
+    """Newest qualifying mirror commit per task file (vault-relative path), from one ``git log --name-only`` pass."""
+    if git_dir is None:
+        return {}
+    try:
+        roots = run_git(git_dir, cfg.vault, "rev-list", "--max-parents=0", "HEAD")
+        log = run_git(git_dir, cfg.vault, "-c", "core.quotePath=false", "log", "--no-show-signature", "--format=%x1e%H%x09%ct%x09%s",
+                      "--name-only", "--", cfg.triage.tasks_dir)
+    except PortfolioError as e:
+        data.hygiene.append(f"mirror git log over {cfg.triage.tasks_dir} failed: {e}; task ages fall back to created or mtime")
+        return {}
+    if roots.returncode != 0 or log.returncode != 0:
+        data.hygiene.append(f"mirror git log over {cfg.triage.tasks_dir} failed; task ages fall back to created or mtime")
+        return {}
+    root_hashes = set(roots.stdout.split())
+    out: dict[str, dt.date] = {}
+    skip, when = True, None
+    for ln in log.stdout.split("\n"):
+        if not ln.strip():
+            continue
+        if ln.startswith("\x1e"):   # a commit header; the sentinel keeps a file named like a header from being read as one
+            parts = ln[1:].split("\t", 2)
+            if len(parts) == 3 and parts[1].isdigit():
+                skip = parts[0] in root_hashes or bool(EXCLUDED_COMMIT_RX.match(parts[2]))
+                when = dt.datetime.fromtimestamp(int(parts[1])).date()
+                continue
+        if skip or when is None:
+            continue
+        rel = unicodedata.normalize("NFC", ln)
+        if rel not in out or out[rel] < when:
+            out[rel] = when
+    return out
+
+
+def collect_tasks(cfg: Config, week: Week, git_dir: Path | None, data: WeeklyData) -> None:
+    status_of = {p.name: p.status for p in data.projects}
+    types_of = {p.name: p.type for p in data.projects}
+    commit_dates = task_commit_dates(cfg, git_dir, data)
+    open_tasks: list[TaskInfo] = []
+    for page in iter_notes(cfg, cfg.triage.tasks_dir, "task", data):
+        h = data.hygiene
+        status = safe_get(page, "status", h) or "inbox"
+        if status not in ("inbox", "todo"):
+            continue
+        rel = str(page.path.relative_to(cfg.vault))
+        project = parse_link_target(safe_get(page, "project", h))
+        created = parse_date(safe_get(page, "created", h))
+        commit = commit_dates.get(unicodedata.normalize("NFC", rel))
+        candidates = [(d, src) for d, src in ((commit, "commit"), (created, "created")) if d is not None]
+        if candidates:
+            last, source = max(candidates)
+        else:
+            try:
+                last, source = dt.datetime.fromtimestamp(page.path.stat().st_mtime).date(), "mtime"
+            except OSError:
+                last, source = week.sunday, "mtime"
+        info = TaskInfo(page.basename, status, project, status_of.get(project), last.isoformat(), source, rel)
+        if types_of.get(project) == "program":
+            data.program_inbox.append({"kind": "task", "name": page.basename, "program": project, "status": status})
+        if info.project_status in ("icebox", "archived"):
+            data.batch_tasks.setdefault(project, []).append(rel)
+            continue
+        open_tasks.append(info)
+    for idea in data.ideas:
+        if idea.status == "inbox" and types_of.get(idea.project) == "program":
+            data.program_inbox.append({"kind": "idea", "name": idea.name, "program": idea.project, "status": idea.status})
+    stale = [t for t in open_tasks if (week.sunday - dt.date.fromisoformat(t.last_change)).days > cfg.weekly.stale_task_days]
+    stale.sort(key=lambda t: (t.last_change, t.name))
+    data.stale_tasks = stale[:cfg.weekly.proposal_cap]
+    for project in data.batch_tasks:
+        data.batch_tasks[project].sort()
+
+
+def collect_lint(cfg: Config, git_dir: Path | None, data: WeeklyData) -> None:
+    try:
+        found: list[Finding] = lint_vault(cfg, git_dir)
+    except PortfolioError as e:
+        data.hygiene.append(f"lint did not run: {e}")
+        return
+    data.lint_total = len(found)
+    data.lint = [f.format() for f in found[:cfg.weekly.hygiene_cap]]
+
+
+def find_pause_start(cfg: Config, page: Page) -> str:
+    """When the current paused or icebox spell began: the date of the oldest row of the newest unbroken run of rows into
+    paused or icebox; ``before YYYY-MM-DD`` when even that row came from paused or icebox (the M1 rows restate a pause)."""
+    start = None
+    for row in iter_history_rows(page, cfg.history_heading):   # newest first
+        f_to, v_to = split_field(row.get("to", ""))
+        d = parse_date(row.get("date"))
+        if f_to != "status" or d is None:
+            continue
+        if v_to not in ("paused", "icebox"):
+            break   # the row before the spell: it ended an active stretch
+        _, v_from = split_field(row.get("from", ""))
+        start = (d, v_from in ("paused", "icebox"))
+        if not start[1]:
+            break   # this row entered the spell from an active status
+    if start is None:
+        return ""
+    return f"before {start[0].isoformat()}" if start[1] else start[0].isoformat()
+
+
+def collect_icebox(cfg: Config, pages: list[Page], week: Week, data: WeeklyData) -> None:
+    by_name = {p.basename: p for p in pages}
+    for info in data.projects:
+        if info.type != "project":
+            continue
+        if info.status == "completed":
+            data.completed.append(info.name)
+        if info.status not in ("paused", "icebox"):
+            continue
+        tripped = (d := parse_date(info.revive_when)) is not None and d <= week.sunday
+        entry = IceboxEntry(info.name, info.status, find_pause_start(cfg, by_name[info.name]), info.revive_when, tripped)
+        data.icebox.append(entry)
+        if tripped:
+            data.revive_candidates.append(entry)
+
+
+def collect_waiting(cfg: Config, pages: list[Page], data: WeeklyData) -> None:
+    for info in data.projects:
+        if info.status != "paused":
+            continue
+        page = next((p for p in pages if p.basename == info.name), None)
+        if page is None:
+            continue
+        newest = next((r for r in iter_history_rows(page, cfg.history_heading) if split_field(r.get("to", "")) == ("status", "paused")), None)
+        if newest and "waiting" in newest.get("reason", "").casefold() and not any(w["page"] == info.name for w in data.waiting):
+            data.waiting.append({"page": info.name, "text": newest["reason"]})
+
+
+def collect_excerpts(cfg: Config, pages: list[Page], data: WeeklyData) -> None:
+    by_name = {p.basename: p for p in pages}
+    n = cfg.weekly.excerpt_lines
+    ex: dict = {"projects": {}, "ideas": {}, "commits": {}}   # inputs are already in data.inputs
+    for name in sorted(find_moved_pages(data)):
+        page = by_name.get(name)
+        if page is None:
+            continue
+        body = section_lines(page, CURRENT_STATE_HEADING)
+        while body and not body[0].strip():
+            body = body[1:]
+        ex["projects"][name] = body[:n] + (["(truncated)"] if len(body) > n else [])
+    for idea in data.ideas:
+        if idea.status != "inbox":
+            continue
+        try:
+            page = Page.read(cfg.vault / idea.path)
+        except (PortfolioError, OSError):
+            continue
+        body = [ln.rstrip("\r") for ln in page.lines[page.fm_end + 1:]]
+        ex["ideas"][idea.name] = body[:IDEA_EXCERPT_LINES] + (["(truncated)"] if len(body) > IDEA_EXCERPT_LINES else [])
+    for repo, commits in data.commits.items():
+        ex["commits"][repo] = [c.subject for c in commits[:REPO_COMMIT_SUBJECTS]] + (["(truncated)"] if len(commits) > REPO_COMMIT_SUBJECTS else [])
+    data.excerpts = ex
+
+
+def shrink_pack(data: WeeklyData) -> None:
+    """Keep the frozen pack under PACK_LIMIT: excerpts go first (projects, then ideas, then commits), then the commit lists."""
+    if len(data.to_json().encode()) <= PACK_LIMIT:
+        return
+    data.truncated = True
+    for key in ("projects", "ideas", "commits"):
+        data.excerpts[key] = {}
+        if len(data.to_json().encode()) <= PACK_LIMIT:
+            return
+    for cap in (REPO_COMMIT_SUBJECTS, 1):   # a page moved through commits stays moved: at least one commit per repo survives
+        data.commits = {k: v[:cap] for k, v in data.commits.items()}
+        if len(data.to_json().encode()) <= PACK_LIMIT:
+            return
+    data.hygiene.append(f"pack still over {PACK_LIMIT} bytes after truncation")
+
+
+def collect(cfg: Config, week: Week, queue_pack: dict | None, today: str, git_dir: Path | None) -> WeeklyData:
+    data = WeeklyData(week.iso, week.monday.isoformat(), week.sunday.isoformat(), today, is_monthly_review(week))
+    pages, _ = collect_projects(cfg, data)
+    collect_moves_and_inputs(cfg, pages, week, data)
+    collect_commits(week, data)
+    collect_daily(cfg, week, data)
+    collect_ideas(cfg, week, data)
+    collect_lessons(cfg, data)
+    collect_tasks(cfg, week, git_dir, data)
+    collect_lint(cfg, git_dir, data)
+    collect_icebox(cfg, pages, week, data)
+    collect_waiting(cfg, pages, data)
+    data.queue = queue_pack
+    if queue_pack is None:
+        data.hygiene.append("queue not read")
+    collect_excerpts(cfg, pages, data)
+    data.proposals = build_proposals(cfg, week, data)
+    shrink_pack(data)
+    return data
+
+
+# ------------------------------------------------------------- proposals ----
+OUTCOME_MARKER_RX = re.compile(r"\s·\s(applied|not understood|duplicate|already so|not applied)\b")
+UNSAFE_LINE_RX = re.compile(r"<|%%|\$\$")
+
+
+def is_safe_proposal_line(line: object) -> bool:
+    """A proposal line or kind read from a pack or the ledger: one line with no control or invisible character, nothing that
+    opens a tag, comment or math block, and no outcome marker of its own. ``build_proposals`` never produces any of these."""
+    return (isinstance(line, str) and not CONTROL_RX.search(line) and not any(_is_invisible(ch) for ch in line)
+            and not UNSAFE_LINE_RX.search(line) and not OUTCOME_MARKER_RX.search(line))
+
+
+def proposal_hash(line: str) -> str:
+    """sha256 of a proposal's decision text: checkbox state, number and any ``·`` outcome marker removed, whitespace collapsed.
+
+    A proposal line never contains `` · `` itself (``clean_proposal_text``), so the marker split can only remove what 6c appended.
+    """
+    s = line.strip()
+    s = re.sub(r"^([-*+•]|\d+[.)])\s+", "", s)
+    s = re.sub(r"^\[[ xX]\]\s*", "", s)
+    s = re.sub(r"^\d+\s*·\s*", "", s)
+    s = OUTCOME_MARKER_RX.split(s, maxsplit=1)[0]
+    s = re.sub(r"\s+", " ", s).strip()
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def format_month(d: str | None) -> str:
+    dd = parse_date(d)
+    return dd.strftime("%B %Y") if dd else "an unknown date"
+
+
+def build_proposals(cfg: Config, week: Week, data: WeeklyData) -> list[Proposal]:
+    """The proposal lines the user ticks. Every page name goes through clean_proposal_text, like every other link in the report;
+    a page whose name needs cleaning will not resolve when the line is applied (6c reports it as not understood)."""
+    lines: list[tuple[str, str]] = []
+    park_until = (week.sunday + dt.timedelta(days=90)).isoformat()
+    for idea in data.ideas:
+        if idea.status != "inbox":
+            continue
+        age = (week.sunday - parse_date(idea.created)).days if parse_date(idea.created) else None
+        if age is not None and age > cfg.weekly.stale_task_days:
+            lines.append(("idea", f"idea [[{clean_proposal_text(idea.name)}]] park until {park_until}: in inbox since {format_month(idea.created)}"))
+        else:
+            lines.append(("idea", f"idea [[{clean_proposal_text(idea.name)}]] keep"))
+    for lesson in data.lessons:
+        if lesson.status == "inbox":
+            target = lesson.promote_to if lesson.promote_to in PROMOTE_TARGETS else "project"
+            lines.append(("lesson", f"lesson [[{clean_proposal_text(lesson.name)}]] promote to {target}"))
+    for cand in data.revive_candidates:
+        if cand.status == "parked idea":
+            lines.append(("idea", f"idea [[{clean_proposal_text(cand.name)}]] keep"))
+        else:
+            lines.append(("status", f"status [[{clean_proposal_text(cand.name)}]] active: revive condition passed ({clean_proposal_text(escape_untrusted(cand.revive_when), link=False)})"))
+    for task in data.stale_tasks:
+        lines.append(("task", f"task [[{clean_proposal_text(task.name)}]] drop: untouched since {task.last_change}"))
+    if data.monthly:
+        for project, paths in sorted(data.batch_tasks.items()):
+            lines.append(("tasks", f"tasks [[{clean_proposal_text(project)}]] drop: {len(paths)} open task(s) of an icebox or archived project"))
+    out = []
+    for n, (kind, line) in enumerate(lines, 1):
+        line = escape_cell(line.replace("\n", " ").replace("\r", " "))
+        out.append(Proposal(n, kind, line, proposal_hash(line)))
+    return out
+
+
+# ------------------------------------------------------------- rendering ----
+def escape_text(s: str | None) -> str:
+    return escape_untrusted(s or "")
+
+
+def format_cell(s: str | None) -> str:
+    return escape_cell(escape_untrusted(s or ""))
+
+
+WIKILINK_RX = re.compile(r"\[\[([^\]\n|#]+)(\|[^\]\n]*)?\]\]")
+
+
+def escape_text_keeping_links(s: str | None) -> str:
+    """``escape_untrusted`` that keeps ``[[Page]]`` links whole: for Inputs and ingest lines, which are lists of references.
+
+    The link target is a page name (control characters and pipes removed), the display alias is escaped like any text.
+    """
+    def seg(text: str) -> str:   # escape_untrusted strips; keep one space at each boundary so links stay separated from words
+        if not text:
+            return ""
+        if not text.strip():
+            return " "
+        return (" " if text[0].isspace() else "") + escape_untrusted(text) + (" " if text[-1].isspace() else "")
+
+    out: list[str] = []
+    pos = 0
+    for m in WIKILINK_RX.finditer(s or ""):
+        before = seg((s or "")[pos:m.start()])
+        if before.endswith("!"):   # after escaping, which strips invisibles: "!\u200b[[X]]" must not become an embed
+            before = before[:-1] + "&#33;"
+        out.append(before)
+        target = clean_link_target(m.group(1))
+        alias = m.group(2)
+        out.append("[[" + target + (("|" + escape_untrusted(alias[1:])) if alias else "") + "]]")
+        pos = m.end()
+    out.append(seg((s or "")[pos:]))
+    return "".join(out).strip()
+
+
+LINK_TARGET_UNSAFE_RX = re.compile(r"[\x00-\x1f\x7f|<>`\\#^\[\]]|\$\$+|%%+")
+
+
+def clean_link_target(name: str) -> str:
+    """A wikilink target: a vault basename with nothing that renders removed: comment openers, ``$$`` and ``%%`` runs (math and
+    Obsidian comments; a single ``$`` stays, the vault names tickers ``$BTC``), pipes, backticks, and the heading and block anchors
+    ``#`` and ``^`` (Obsidian forbids ``# ^ [ ] |`` in note names, so a real page loses nothing)."""
+    return re.sub(r"\s+", " ", LINK_TARGET_UNSAFE_RX.sub(" ", name)).strip()
+
+
+def clean_proposal_text(text: str, link: bool = True) -> str:
+    """Text inside a proposal line: a link target or a value, with the ``·`` separator replaced so the line can never carry
+    an outcome marker of its own and two different lines can never hash alike."""
+    return (clean_link_target(text) if link else text).replace("·", "-")
+
+
+def format_link(name: str) -> str:
+    """A wikilink to a vault page. A filename can carry ``<!--`` or ``$$``, so the target is cleaned like any link target."""
+    return "[[" + escape_cell(clean_link_target(name)) + "]]"
+
+
+def deterministic_headline(data: WeeklyData) -> str:
+    active = [p for p in data.projects if p.type == "project" and p.status == "active"]
+    moved_names = find_moved_pages(data)
+    moved_active = len([p for p in active if p.name in moved_names])
+    return (f"moved {moved_active} of {len(active)} projects · waiting on you {len(data.waiting)} · proposals {len(data.proposals)} · "
+            f"not understood {len([d for d in data.decisions_pending if d.get('kind') == 'unknown']) if data.decisions_pending else 0} · "
+            f"captures held {count_held(data)} · hygiene {data.lint_total}")
+
+
+def count_held(data: WeeklyData) -> int:
+    """Held captures this week, one per item id across the daily notes and the queue pack."""
+    ids: set[str] = set()
+    unnumbered = 0
+    for h in data.held:
+        m = next((re.match(r"^item (\S+)$", c) for c in h.cells if re.match(r"^item (\S+)$", c)), None)
+        if m:
+            ids.add(m.group(1))
+        else:
+            unnumbered += 1
+    if isinstance(data.queue, dict):
+        for item in data.queue.get("held", []):
+            ids.add(str(item.get("id", f"queue-{unnumbered}")))
+    return len(ids) + unnumbered
+
+
+def find_moved_pages(data: WeeklyData) -> dict[str, str]:
+    """Page → how it moved: ``rows``, ``inputs``, ``commits`` or ``(shared)`` when only shared-repo commits."""
+    out: dict[str, str] = {}
+    for m in data.moved:
+        out[m.page] = "rows"
+    for i in data.inputs:
+        out.setdefault(i.page, "inputs")
+    for repo, pages in data.repo_pages.items():
+        if not data.commits.get(repo):
+            continue
+        for p in pages:
+            label = "(shared)" if len(pages) > 1 else "commits"
+            if p not in out or (out[p] == "(shared)" and label == "commits"):
+                out[p] = label
+    return out
+
+
+def wrap_slot(name: str, body: list[str]) -> list[str]:
+    return [f"<!-- slot: {name} -->", *body, f"<!-- /slot: {name} -->"]
+
+
+def render_active(cfg: Config, data: WeeklyData) -> list[str]:
+    out: list[str] = []
+    moved = find_moved_pages(data)
+    waiting = {w["page"]: w["text"] for w in data.waiting}
+    for area in cfg.areas + ["unclassified"]:
+        rows = [p for p in data.projects if p.type == "project" and p.status == "active"
+                and ((p.area if p.area in cfg.areas else "unclassified") == area)]
+        if not rows:
+            continue
+        out += [f"### {area}", "", "| Program | Project | Status | Moved this week | Waiting on you |", "|---|---|---|---|---|"]
+        for p in sorted(rows, key=lambda p: (p.program or "", p.name)):
+            out.append(f"| {format_link(p.program) if p.program else '—'} | {format_link(p.name)} | {format_cell(p.status)} | {format_cell(moved.get(p.name, '—'))} | {format_cell(waiting.get(p.name, '—'))} |")
+        out.append("")
+    return out or ["No active projects.", ""]
+
+
+def render_moved(data: WeeklyData) -> list[str]:
+    out: list[str] = []
+    pages = sorted(find_moved_pages(data))
+    if not pages:
+        out.append("Nothing moved this week.")
+    for name in pages:
+        out += [f"### {format_link(name)}", ""]
+        rows = [m for m in data.moved if m.page == name]
+        if rows:
+            out += ["| Date | Field | From | To | Reason | By |", "|---|---|---|---|---|---|"]
+            out += [f"| {format_cell(m.date)} | {format_cell(m.field)} | {format_cell(m.old or '—')} | {format_cell(m.new or '—')} | {format_cell(m.reason)} | {format_cell(m.by)} |" for m in rows]
+            out.append("")
+        inputs = [i for i in data.inputs if i.page == name]
+        if inputs:
+            out += [f"- {format_cell(i.date)} · {escape_text_keeping_links(i.text)}" for i in inputs] + [""]
+        for repo, pages_ in sorted(data.repo_pages.items()):
+            if name in pages_ and len(pages_) == 1 and data.commits.get(repo):
+                out += [f"Commits in `{escape_text(Path(repo).name)}`:", ""]
+                out += [f"- {format_cell(c.date)} `{escape_text(c.short)}` {escape_text(c.subject)}" for c in data.commits[repo]] + [""]
+    shared = [(r, ps) for r, ps in sorted(data.repo_pages.items()) if len(ps) > 1 and data.commits.get(r)]
+    if shared:
+        out += ["### Shared repos", ""]
+        for repo, ps in shared:
+            out += [f"`{escape_text(Path(repo).name)}` (" + ", ".join(format_link(p) for p in ps) + "):", ""]
+            out += [f"- {format_cell(c.date)} `{escape_text(c.short)}` {escape_text(c.subject)}" for c in data.commits[repo]] + [""]
+    if data.repo_errors:
+        out += ["Repos not read: " + "; ".join(escape_text(e) for e in data.repo_errors), ""]
+    return out
+
+
+def render_blocked(data: WeeklyData) -> list[str]:
+    out: list[str] = []
+    if data.waiting:
+        out += ["| Project | Waiting on you |", "|---|---|"] + [f"| {format_link(w['page'])} | {format_cell(w['text'])} |" for w in data.waiting] + [""]
+    paused = [p for p in data.projects if p.type == "project" and p.status == "paused"]
+    if paused:
+        out += ["| Paused | Since | Revive when |", "|---|---|---|"]
+        out += [f"| {format_link(p.name)} | {format_cell(p.status_since or '—')} | {format_cell(p.revive_when or '—')} |" for p in sorted(paused, key=lambda p: p.name)] + [""]
+    return out or ["Nothing blocked.", ""]
+
+
+def render_ideas(data: WeeklyData) -> list[str]:
+    out: list[str] = []
+    live = [i for i in data.ideas if i.status in ("inbox", "exploring")]
+    if live:
+        out += ["| Idea | Status | Project | Created |", "|---|---|---|---|"]
+        out += [f"| {format_link(i.name)} | {format_cell(i.status)} | {format_link(i.project) if i.project else '—'} | {format_cell(i.created or '—')} |" for i in sorted(live, key=lambda i: (i.status, i.name))] + [""]
+    else:
+        out += ["No ideas in inbox or exploring.", ""]
+    revived = [c for c in data.revive_candidates if c.status == "parked idea"]
+    if revived:
+        out += ["Parked ideas whose revive date has passed: " + ", ".join(f"{format_link(c.name)} ({format_cell(c.revive_when)})" for c in revived), ""]
+    return out
+
+
+def render_lessons(data: WeeklyData) -> list[str]:
+    inbox = [l for l in data.lessons if l.status in ("inbox", "proposed")]
+    if not inbox:
+        return ["No lessons waiting.", ""]
+    return ["| Lesson | Status | Rule | Promote to |", "|---|---|---|---|"] + \
+        [f"| {format_link(l.name)} | {format_cell(l.status)} | {format_cell(l.rule)} | {format_cell(l.promote_to or l.project or '—')} |" for l in inbox] + [""]
+
+
+def render_next_week(data: WeeklyData) -> list[str]:
+    out: list[str] = []
+    for p in sorted((p for p in data.projects if p.type == "project" and p.status == "active"), key=lambda p: p.name):
+        if p.milestone:
+            out.append(f"- {format_link(p.name)}: {escape_text_keeping_links(p.milestone)}")
+        elif p.next_step:
+            out.append(f"- {format_link(p.name)}: {escape_text_keeping_links(p.next_step)} (from next steps)")
+        else:
+            out.append(f"- {format_link(p.name)}: no milestone set")
+    return out or ["No active projects."]
+
+
+def render_unrouted(data: WeeklyData) -> list[str]:
+    out: list[str] = []
+    q = data.queue if isinstance(data.queue, dict) else None
+    held = [h for h in (q.get("held", []) if q else []) if str(h.get("reason", "")) != "sender"]   # sender holds are a count, not rows (s11)
+    if held:
+        out += ["| Item | Subject | Held because | Age |", "|---|---|---|---|"]
+        for h in held:
+            out.append(f"| {format_cell(str(h.get('id', '?')))} | {format_cell(str(h.get('subject', '')))} | {format_cell(str(h.get('reason', h.get('last_error', ''))))} | {format_cell(str(h.get('age', '')))} |")
+        out.append("")
+    if q and q.get("needs_mac"):
+        out += [f"Waiting for the Mac: {len(q['needs_mac'])} item(s).", ""]
+    if q and q.get("sender_holds"):
+        out += [f"Sender holds (not routed): {int(q['sender_holds'])}.", ""]
+    if q and isinstance(q.get("metrics"), dict):
+        m = q["metrics"]
+        out += ["Capture metrics this week: " + ", ".join(f"{escape_text(str(k))} {escape_text(str(m[k]))}" for k in
+                                                          ("received", "routed", "median_route_minutes", "needs_mac", "dropped") if k in m)
+                + (f"; replies {int(q['replies'])}" if isinstance(q.get("replies"), int) else "") + ".", ""]
+    if data.held:
+        out += ["Held in the daily notes this week:", ""] + [f"- {format_cell(h.date)} · " + " · ".join(format_cell(c) for c in h.cells[1:]) for h in data.held] + [""]
+    if not q:
+        out += ["Queue not read.", ""]
+    if data.ingests:
+        out += [f"Ingested this week: {len(data.ingests)}", ""] + [f"- {escape_text_keeping_links(i)}" for i in data.ingests] + [""]
+    if data.program_inbox:
+        out += ["Program inbox (items parked on a program page, not a leaf):", "", "| Kind | Item | Program | Status |", "|---|---|---|---|"]
+        out += [f"| {format_cell(i['kind'])} | {format_link(i['name'])} | {format_link(i['program'])} | {format_cell(i['status'])} |" for i in data.program_inbox] + [""]
+    return out
+
+
+def render_hygiene(data: WeeklyData) -> list[str]:
+    out: list[str] = []
+    if data.lint:
+        out += [f"Lint: {data.lint_total} finding(s)" + (f", first {len(data.lint)}:" if data.lint_total > len(data.lint) else ":"), ""]
+        out += [f"- {escape_text(l)}" for l in data.lint] + [""]
+    if data.hygiene:
+        out += ["Report notes (not counted in the headline):", ""] + [f"- {escape_text(h)}" for h in data.hygiene] + [""]
+    return out or ["Clean.", ""]
+
+
+def render_icebox(data: WeeklyData) -> list[str]:
+    if not data.monthly:
+        return ["Monthly review; next on the first Sunday of the month.", ""]
+    out: list[str] = []
+    if data.icebox:
+        out += ["| Project | Status | Since | Revive when |", "|---|---|---|---|"]
+        out += [f"| {format_link(e.name)} | {format_cell(e.status)} | {format_cell(e.since or '—')} | {format_cell(e.revive_when or '—')}{' ⚠️ passed' if e.tripped else ''} |" for e in sorted(data.icebox, key=lambda e: e.name)] + [""]
+    if data.completed:
+        out += ["Completed: " + ", ".join(format_link(n) for n in sorted(data.completed)), ""]
+    parked = [i for i in data.ideas if i.status == "parked"]
+    if parked:
+        out += ["| Parked idea | Revive when |", "|---|---|"] + [f"| {format_link(i.name)} | {format_cell(i.revive_when or '—')} |" for i in sorted(parked, key=lambda i: i.name)] + [""]
+    if data.batch_tasks:
+        out += ["Open tasks of icebox or archived projects (one batch proposal each in §10): " +
+                ", ".join(f"{format_link(p)} {len(ps)}" for p, ps in sorted(data.batch_tasks.items())), ""]
+    return out or ["Nothing in the icebox.", ""]
+
+
+def render_decisions(data: WeeklyData, marker: str) -> list[str]:
+    applied = "; ".join(escape_text(a) for a in data.applied_since_last) if data.applied_since_last else "none"
+    out = [f"> Applied since last report: {applied}", "", "Proposed (tick a box, or reply `ok 1,3` / `2 drop: reason`):", ""]
+    out += [f"- [ ] {p.n} · {p.line}" for p in data.proposals] or ["(no proposals this week)"]
+    out += ["", marker, "", "Your lines (one decision per line; `status|milestone|archive|idea|task|tasks|lesson|plan|move|route|candidate`):", "", "- "]
+    return out
+
+
+def new_marker(week: Week) -> str:
+    return f"<!-- decisions {week.iso} {secrets.token_hex(8)} -->"
+
+
+def render_report(cfg: Config, data: WeeklyData, model: dict | None, decisions_block: list[str] | None, marker: str,
+                  applied: int = 0, unknown: int = 0) -> str:
+    """The whole file. ``model`` fragments fill their slots; ``decisions_block`` replaces §10's body (``--force``)."""
+    week = parse_week(data.week)
+    narrated = bool(model)
+    fm = ["---", "type: weekly-report", f"week: {data.week}", f"from: {data.monday}", f"to: {data.sunday}", f"generated: {data.generated}",
+          f"narrated: {'true' if narrated else 'false'}", f"proposals: {len(data.proposals)}", f"decisions_applied: {applied}",
+          f"decisions_unknown: {unknown}", "---", ""]
+    body: list[str] = [f"# {week.file_stem} ({data.monday} to {data.sunday})", ""]
+    sections = {
+        1: wrap_slot("headline", [deterministic_headline(data)]),
+        2: render_active(cfg, data),
+        3: wrap_slot("project_detail", render_moved(data)),
+        4: render_blocked(data),
+        5: wrap_slot("ideas_proposed", render_ideas(data)),
+        6: render_lessons(data),
+        7: wrap_slot("next_week", render_next_week(data)),
+        8: render_unrouted(data),
+        9: render_hygiene(data),
+        11: render_icebox(data),
+        10: decisions_block if decisions_block is not None else render_decisions(data, marker),
+    }
+    for n in SECTION_ORDER:
+        body += [f"## {n}. {SECTION_TITLES[n]}", ""] + sections[n]
+        if body[-1] != "":
+            body.append("")
+    text = "\n".join(fm + body)
+    if model:
+        text = fill_slots(text, model)
+    check_headings(text)   # a field from a pack or a page can never add or hide a section
+    return text
+
+
+# ----------------------------------------------------- model pack and slots ----
+def find_refusal_reasons(fragment: str, recognised: Callable[[str], bool] | None = None) -> list[str]:
+    """Why a model fragment is refused (§5.1); empty when it is acceptable."""
+    why: list[str] = []
+    if len(fragment) > FRAGMENT_LIMIT:
+        why.append(f"over {FRAGMENT_LIMIT} characters")
+    if "\r" in fragment:
+        why.append("carriage return")
+    if "\x00" in fragment:
+        why.append("NUL")
+    if "<!--" in fragment:
+        why.append("HTML comment")
+    if "%%" in fragment:
+        why.append("Obsidian comment")
+    if "$$" in fragment:
+        why.append("math block")
+    if re.search(r"<[A-Za-z!/?]", fragment):
+        why.append("HTML tag")
+    fence = FenceTracker()
+    for raw in fragment.split("\n"):
+        # a heading, checkbox or HTML block inside a blockquote or a (nested) list item still renders as one: test the innermost line
+        probes, ln = [raw], raw
+        while (m := CONTAINER_PREFIX_RX.match(ln)) and m.end() > 0:
+            ln = ln[m.end():]
+            probes.append(ln)   # every container depth: `> - [ ] x` is a checkbox one level in
+        for probe in probes:
+            if re.match(r"^\s{0,3}#{1,6}(\s|$)", probe):
+                why.append("ATX heading")
+            if re.match(r"^\s{0,3}(=+|-+)\s*$", probe):
+                why.append("setext underline")
+            if re.match(r"^\s{0,3}<", probe):
+                why.append("HTML block")
+            if re.match(r"^\s{0,3}\[[^\]]+\]:", probe):
+                why.append("reference definition")
+            if ANY_CHECKBOX_RX.match(probe):
+                why.append("checkbox line")
+            if recognised is not None and recognised(probe):
+                why.append("a line the decisions grammar recognises")
+        fence.feed(raw)
+    if fence.open:
+        why.append("unbalanced fence")
+    return sorted(set(why))
+
+
+def load_model_pack(text: str, recognised: Callable[[str], bool] | None = None) -> dict[str, str]:
+    """The model's JSON object → the usable fragments. Invalid JSON or any refused fragment is exit 8 (the whole pack).
+
+    A missing key is allowed: that slot keeps its deterministic text. ``recognised`` defaults to GRAMMAR_HOOK (phase 6c).
+    """
+    if recognised is None:
+        recognised = GRAMMAR_HOOK
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise PortfolioError(8, f"model pack is not valid JSON: {e}")
+    if not isinstance(raw, dict):
+        raise PortfolioError(8, "model pack is not a JSON object")
+    out: dict[str, str] = {}
+    for name in SLOT_NAMES:
+        if name not in raw:
+            continue
+        frag = raw[name]
+        if not isinstance(frag, str):
+            raise PortfolioError(8, f"model pack: {name} is not a string")
+        why = find_refusal_reasons(frag, recognised)
+        if why:
+            raise PortfolioError(8, f"model pack refused: {name}: {', '.join(why)}")
+        out[name] = frag.strip("\n")
+    unknown = set(raw) - set(SLOT_NAMES)
+    if unknown:
+        raise PortfolioError(8, f"model pack has unknown keys: {', '.join(sorted(unknown))}")
+    return out
+
+
+def numbered_headings(text: str) -> list[int]:
+    """The ``## n.`` headings of a report in order, outside fences.
+
+    ATX only: a setext form cannot carry the number, because ``n. Title`` is a list item in CommonMark and the line under it a
+    thematic break, so counting it would let a user's numbered line break the heading check.
+    """
+    out: list[int] = []
+    fence = FenceTracker()
+    for ln in text.split("\n"):
+        ln = ln.rstrip("\r")
+        if fence.feed(ln):
+            continue
+        m = re.match(r"^## (\d+)\.\s", ln)
+        if m:
+            out.append(int(m.group(1)))
+    return out
+
+
+def check_headings(text: str) -> None:
+    got = numbered_headings(text)
+    if got != list(SECTION_ORDER):
+        raise PortfolioError(8, f"heading check failed: expected sections {list(SECTION_ORDER)}, found {got}; nothing written")
+
+
+def fill_slots(text: str, model: dict[str, str]) -> str:
+    """Replace each ``<!-- slot: name -->`` … ``<!-- /slot: name -->`` block with the model's fragment; then check the headings.
+
+    A slot the pack lacks keeps its deterministic text and its slot lines.
+    """
+    lines = text.split("\n")
+    out: list[str] = []
+    i = 0
+    seen: dict[str, int] = {}
+    while i < len(lines):
+        m = SLOT_OPEN_RX.match(lines[i].rstrip("\r"))
+        if not m:
+            out.append(lines[i])
+            i += 1
+            continue
+        name = m.group(1)
+        seen[name] = seen.get(name, 0) + 1
+        j = next((k for k in range(i + 1, len(lines)) if (mc := SLOT_CLOSE_RX.match(lines[k].rstrip("\r"))) and mc.group(1) == name), None)
+        if j is None:
+            raise PortfolioError(8, f"slot {name} has no closing line; nothing written")
+        if name in model:
+            out += model[name].split("\n")
+        else:
+            out += lines[i:j + 1]
+        i = j + 1
+    for name in model:
+        if seen.get(name, 0) != 1:
+            raise PortfolioError(8, f"slot {name}: expected exactly one slot block, found {seen.get(name, 0)}; nothing written")
+    result = "\n".join(out)
+    check_headings(result)
+    return result
+
+
+def set_frontmatter_flag(text: str, key: str, value: str) -> str:
+    return re.sub(rf"^{re.escape(key)}: .*$", f"{key}: {value}", text, count=1, flags=re.M)
+
+
+# ---------------------------------------------------------------- ledger ----
+LEDGER_NAME = ".decisions-ledger.json"
+
+
+def ledger_path(cfg: Config) -> Path:
+    return cfg.vault / cfg.weekly.weekly_dir / LEDGER_NAME
+
+
+def load_ledger(cfg: Config) -> tuple[dict, str | None]:
+    """The ledger and the exact text it was read from (None when absent). A ledger that fails to parse is exit 4."""
+    path = ledger_path(cfg)
+    if not path.is_file():
+        return {"version": 1, "keys": {}, "proposals": {}, "batches": {}}, None
+    before = read_exact(path)
+    try:
+        data = json.loads(before)
+    except json.JSONDecodeError as e:
+        raise PortfolioError(4, f"{path.name} is not valid JSON ({e}); fix it by hand, nothing is applied until then")
+    if not isinstance(data, dict):
+        raise PortfolioError(4, f"{path.name} is not a JSON object")
+    for key in ("keys", "proposals", "batches"):
+        data.setdefault(key, {})
+        if not isinstance(data[key], dict):
+            raise PortfolioError(4, f"{path.name}: {key} must be an object; fix it by hand")
+    for wk, entry in data["proposals"].items():
+        if not isinstance(entry, dict) or not all(re.fullmatch(r"[1-9][0-9]*", k) and isinstance(v, dict) and isinstance(v.get("line"), str)
+                                                 and isinstance(v.get("hash"), str) and isinstance(v.get("kind", "?"), str) for k, v in entry.items()):
+            raise PortfolioError(4, f"{path.name}: proposals[{wk!r}] must map numbers to objects with line and hash; fix it by hand")
+        for k, v in entry.items():
+            if not is_safe_proposal_line(v["line"]) or v["hash"] != proposal_hash(v["line"]) or not is_safe_proposal_line(v.get("kind", "?")):
+                raise PortfolioError(4, f"{path.name}: proposals[{wk!r}][{k}] is not a safe line with its own hash; fix it by hand")
+    data.setdefault("version", 1)
+    return data, before
+
+
+def load_recorded_proposals(ledger: dict, week: Week) -> list[Proposal] | None:
+    """The proposals the ledger recorded for the week, numbered as mailed; None when the week was never written."""
+    recorded = ledger["proposals"].get(week.iso)
+    if recorded is None:
+        return None
+    return [Proposal(int(k), str(v.get("kind", "?")), v["line"], v["hash"]) for k, v in sorted(recorded.items(), key=lambda kv: int(kv[0]))]
+
+
+def dump_ledger(ledger: dict) -> str:
+    return json.dumps(ledger, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+# ------------------------------------------------------------- the command ----
+def resolve_weekly_file(cfg: Config, week: Week) -> Path:
+    return cfg.vault / cfg.weekly.weekly_dir / f"{week.file_stem}.md"
+
+
+def extract_decisions_block(text: str) -> list[str] | None:
+    """The §10 body of an existing report (everything after its heading line), for ``--force``."""
+    lines = text.split("\n")
+    idx = next((i for i, ln in enumerate(lines) if ln.rstrip("\r") == f"## 10. {SECTION_TITLES[10]}"), None)
+    if idx is None:
+        return None
+    body = lines[idx + 1:]
+    if body and body[0] == "":
+        body = body[1:]
+    return body
+
+
+def find_marker(text: str) -> str | None:
+    found = [ln for ln in text.split("\n") if MARKER_RX.match(ln.rstrip("\r"))]
+    return found[-1].rstrip("\r") if found else None
+
+
+def build_headline_text(data: WeeklyData, model: dict | None) -> str:
+    parts = [model["headline"] if model and "headline" in model else deterministic_headline(data), ""]
+    if data.proposals:
+        parts += ["Proposed:"] + [f"{p.n}. {p.line}" for p in data.proposals] + [""]
+    if data.waiting:
+        parts += ["Waiting on you:"] + [f"- {w['page']}: {w['text']}" for w in data.waiting] + [""]
+    return "\n".join(parts)
+
+
+def run_weekly(cfg: Config, args, today: str, git_dir: Path | None, out) -> int:
+    """``portfolio.py weekly``; returns the exit code. ``args`` carries the §5.1 flags."""
+    now = parse_now(args.now) if args.now else dt.datetime.now()
+    if args.week:
+        week = parse_week(args.week)
+        if week.due > now and (args.apply or not args.from_pack):
+            raise PortfolioError(2, f"{week.iso} is not due until {week.due:%Y-%m-%d %H:%M}")
+    else:
+        week = report_week(now)
+    target = resolve_weekly_file(cfg, week)
+    model: dict[str, str] | None = None
+    if args.model_pack:
+        if not args.fill_slots and not args.from_pack:
+            raise PortfolioError(2, "--model-pack needs --from-pack (the narrative and the tables must come from one frozen pack) or --fill-slots")
+        model = load_model_pack(read_exact(Path(args.model_pack)))
+    if args.fill_slots:
+        return fill_slots_in_place(cfg, target, model, args.apply, git_dir, out, args.json)
+    existing = read_exact(target) if target.is_file() else None
+    if existing is not None and args.apply and not args.force:
+        raise PortfolioError(3, f"up to date: {target.name} exists; --force re-renders it")
+    if args.headline_out and args.force:
+        raise PortfolioError(2, "--headline-out with --force: the headline was mailed when the report was first written")
+    block: list[str] | None = None
+    marker_in_block: str | None = None
+    if existing is not None and args.force:
+        block = extract_decisions_block(existing)
+        marker_in_block = find_marker("\n".join(block)) if block is not None else None
+        if block is None or marker_in_block is None or MARKER_RX.match(marker_in_block).group(1) != week.iso:
+            raise PortfolioError(8, f"{target.name} has no '## 10. {SECTION_TITLES[10]}' block with this week's marker; --force would lose the user's lines, nothing written")
+    queue_pack = load_queue_pack(Path(args.queue_pack)) if args.queue_pack else None
+    daily = ensure_daily_note(cfg, today) if args.apply else None
+    if args.from_pack:
+        data = WeeklyData.from_json(read_exact(Path(args.from_pack)))
+        if data.week != week.iso:
+            raise PortfolioError(2, f"pack is for {data.week}, not {week.iso}")
+        check_batch_paths(cfg, data)
+    else:
+        data = collect(cfg, week, queue_pack, today, git_dir)
+    ledger, ledger_before = load_ledger(cfg)
+    recorded = load_recorded_proposals(ledger, week)
+    if block is not None:   # --force: §10 and the proposal numbers stay what the ledger recorded when the report was first written
+        if recorded is None and any(CHECKBOX_RX.match(ln) for ln in block):
+            raise PortfolioError(8, f"{target.name} lists proposals but the ledger has none for {week.iso}; a reply could not be verified, nothing written")
+        data.proposals = recorded or []
+    elif recorded is not None:   # the file is gone but the mail went out: the numbers it carried stay valid
+        data.proposals = recorded
+    marker = marker_in_block or new_marker(week)
+    applied, unknown = read_decision_counters(existing) if existing else (0, 0)
+    text = render_report(cfg, data, model, block, marker, applied, unknown)
+    if not args.apply:
+        if args.pack_out:
+            Path(args.pack_out).write_text(data.to_json(), encoding="utf-8")
+        if args.headline_out:
+            Path(args.headline_out).write_text(build_headline_text(data, model), encoding="utf-8")
+        if args.json:
+            print(json.dumps(build_summary(data, target, cfg, model, [])), file=out)
+        else:
+            out.write(text)
+        return 0
+    assert daily is not None
+    register_change, register_notes = None, []
+    try:
+        register_change, register_notes = plan_register(cfg, today, apply=True, force=False)
+    except PortfolioError as e:
+        register_notes.append(f"register not regenerated: {e}")
+    if recorded is None:   # first write of the week: record what was proposed, so a reply can be verified against it
+        ledger["proposals"][week.iso] = {str(p.n): {"hash": p.hash, "line": p.line, "kind": p.kind} for p in data.proposals}
+        ledger["batches"][week.iso] = dict(sorted(data.batch_tasks.items()))
+    daily_line = f"- weekly | {format_link(week.file_stem)} | moved {len(find_moved_pages(data))} | decisions 0 applied, 0 not understood | hygiene {data.lint_total}"
+    already_logged = any(ln.rstrip("\r").startswith(f"- weekly | {format_link(week.file_stem)} |") for ln in daily.text.split("\n"))
+    if not already_logged:
+        insert_daily_line(daily.text, cfg.daily_notes_heading, daily_line)   # a daily note without the heading refuses here (4), before the mirror is tagged
+    changes = [Change(target, existing, text), Change(daily.path, daily.before, daily.text)]
+    if register_change is not None:
+        changes.append(register_change)
+    changes.append(Change(ledger_path(cfg), ledger_before, dump_ledger(ledger)))
+    for note_ in register_notes:
+        print(f"register: {note_}", file=sys.stderr)
+    tag = None
+    if git_dir is None:
+        if not already_logged:
+            changes[1].after = insert_daily_line(daily.text, cfg.daily_notes_heading, daily_line)
+        write_changes(changes)
+    else:
+        with MirrorLock(git_dir):
+            verify_unchanged(changes)
+            tag = tag_mirror(cfg, "weekly", [c.path for c in changes])
+            print(f"restore point: tag {tag} on the mirror", file=sys.stderr)
+            if not already_logged:   # the line names the restore point, so it is built after the tag, as run_plan does
+                changes[1].after = insert_daily_line(daily.text, cfg.daily_notes_heading, f"{daily_line} | tag {tag}")
+            write_changes(changes)
+    if args.pack_out:   # the mail body and the pack exist only for a report that was written
+        Path(args.pack_out).write_text(data.to_json(), encoding="utf-8")
+    if args.headline_out:
+        Path(args.headline_out).write_text(build_headline_text(data, model), encoding="utf-8")
+    if args.json:
+        print(json.dumps(build_summary(data, target, cfg, model, register_notes, tag)), file=out)
+    else:
+        print(f"wrote {target.relative_to(cfg.vault)}", file=sys.stderr)
+    return 0
+
+
+def check_batch_paths(cfg: Config, data: WeeklyData) -> None:
+    """A frozen batch names task files 6c will drop: each must be a task note under the tasks dir, nothing a pack could point elsewhere."""
+    tasks_dir = (cfg.vault / cfg.triage.tasks_dir).resolve()
+    for project, paths in data.batch_tasks.items():
+        for rel in paths:
+            if "\x00" in rel:
+                raise PortfolioError(2, f"pack batch for {project}: path contains NUL")
+            p = Path(rel)
+            if p.is_absolute() or ".." in p.parts or not (cfg.vault / p).resolve().is_relative_to(tasks_dir):
+                raise PortfolioError(2, f"pack batch for {project}: {rel} is not under {cfg.triage.tasks_dir}")
+            try:
+                if Page.read(cfg.vault / p).get("type") != "task":
+                    raise PortfolioError(2, f"pack batch for {project}: {rel} is not a task note")
+            except (OSError, NoFrontmatter) as e:
+                raise PortfolioError(2, f"pack batch for {project}: {rel} is not a readable task note ({e})")
+
+
+def read_decision_counters(text: str) -> tuple[int, int]:
+    """``decisions_applied`` and ``decisions_unknown`` from an existing report's frontmatter; a re-render keeps them."""
+    fm = text.split("\n---\n", 1)[0]
+    vals = []
+    for key in ("decisions_applied", "decisions_unknown"):
+        m = re.search(rf"^{key}:\s*(\d+)\s*$", fm, re.M)
+        vals.append(int(m.group(1)) if m else 0)
+    return vals[0], vals[1]
+
+
+def validate_queue_pack(pack: object) -> dict:
+    if not isinstance(pack, dict):
+        raise PortfolioError(2, "queue pack is not a JSON object")
+    for key in ("held", "needs_mac"):
+        if not isinstance(pack.get(key, []), list) or not all(isinstance(x, dict) for x in pack.get(key, [])):
+            raise PortfolioError(2, f"queue pack: {key} must be a list of objects")
+    for key in ("sender_holds", "replies"):
+        if key in pack and (not isinstance(pack[key], int) or isinstance(pack[key], bool)):
+            raise PortfolioError(2, f"queue pack: {key} must be an integer")
+    if "metrics" in pack and not isinstance(pack["metrics"], dict):
+        raise PortfolioError(2, "queue pack: metrics must be an object")
+    return pack
+
+
+def load_queue_pack(path: Path) -> dict:
+    try:
+        pack = json.loads(read_exact(path))
+    except (OSError, PortfolioError, json.JSONDecodeError) as e:
+        raise PortfolioError(2, f"queue pack unreadable: {e}")
+    return validate_queue_pack(pack)
+
+
+def build_summary(data: WeeklyData, target: Path, cfg: Config, model: dict | None, register_notes: list[str], tag: str | None = None) -> dict:
+    return {"week": data.week, "path": str(target.relative_to(cfg.vault)), "narrated": bool(model), "proposals": [asdict(p) for p in data.proposals],
+            "hygiene": data.hygiene, "lint_total": data.lint_total, "register_notes": register_notes, "tag": tag,
+            "stale_tasks": [{"path": t.path, "last_change": t.last_change, "age_source": t.age_source} for t in data.stale_tasks],
+            "batch_tasks": data.batch_tasks, "moved": sorted(find_moved_pages(data)), "truncated": data.truncated}
+
+
+def fill_slots_in_place(cfg: Config, target: Path, model: dict[str, str] | None, apply: bool, git_dir: Path | None, out, as_json: bool = False) -> int:
+    """Replace the slot blocks of the existing report with the model's fragments; under the mirror lock and a tag, like every write."""
+    if not target.is_file():
+        raise PortfolioError(2, f"{target.name} does not exist; render it first")
+    if not model or not any(k in SLOT_NAMES for k in model):
+        raise PortfolioError(2, "--fill-slots needs --model-pack with at least one slot fragment")
+    before = read_exact(target)
+    if "narrated: true" in before.split("\n---\n", 1)[0] or not any(SLOT_OPEN_RX.match(ln) for ln in before.split("\n")):
+        raise PortfolioError(3, f"up to date: {target.name} is already narrated")
+    after = set_frontmatter_flag(fill_slots(before, model), "narrated", "true")
+    changes = [Change(target, before, after)]
+    tag = None
+    if apply:
+        if git_dir is None:
+            write_changes(changes)
+        else:
+            with MirrorLock(git_dir):
+                verify_unchanged(changes)
+                tag = tag_mirror(cfg, "weekly-fill", [target])
+                print(f"restore point: tag {tag} on the mirror", file=sys.stderr)
+                write_changes(changes)
+        print(f"filled slots in {target.relative_to(cfg.vault)}", file=sys.stderr)
+    if as_json:
+        print(json.dumps({"path": str(target.relative_to(cfg.vault)), "narrated": True, "applied": apply, "tag": tag,
+                          "slots": sorted(k for k in model if k in SLOT_NAMES)}), file=out)
+    elif not apply:
+        out.write(after)
+    return 0

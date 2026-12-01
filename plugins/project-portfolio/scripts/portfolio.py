@@ -14,8 +14,10 @@ commits the touched files if they carry uncommitted edits, tags the mirror
 every file atomically, then releases the lock.
 
 Subcommands: set-status, set-milestone, set-program, set-area, archive, lint
-(checks every page; writes nothing; exit 1 on any ERROR) and register (writes the
-generated register page; no tag, since a generated page needs no restore point).
+(checks every page; writes nothing; exit 1 on any ERROR), register (writes the
+generated register page; no tag, since a generated page needs no restore point)
+and weekly (renders the week's report from the vault, the repos and an optional
+queue pack; --apply writes it, the daily line, the register and the ledger).
 The transitions themselves live in ``portfolio_transitions.py`` so other commands
 (the weekly decisions) can run them in-process.
 
@@ -50,6 +52,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))   # sibling modules, al
 from portfolio_core import DEFAULT_CONFIG, PortfolioError, load_config, validate_git_dir, write_changes  # noqa: E402
 from portfolio_report import lint_vault, parse_date, plan_register  # noqa: E402
 from portfolio_transitions import Plan, run_plan, transition  # noqa: E402
+from portfolio_weekly import run_weekly  # noqa: E402
 
 
 def plan_from_args(cfg, args: argparse.Namespace, today: str) -> Plan:
@@ -83,6 +86,19 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("lint", help="check pages, history rows, program rules, repo contracts and the mirror; writes nothing", parents=[common])
     sp = sub.add_parser("register", help="generate the register page from frontmatter, PROJECT.md files and git", parents=[common])
     sp.add_argument("--force", action="store_true", help="write even when pages are duplicated or unreadable")
+    sp = sub.add_parser("weekly", help="render the weekly report (stdout; --apply writes the file, daily line, register and ledger)", parents=[common])
+    sp.add_argument("--now", help="the current local time, YYYY-MM-DDTHH:MM (default: now); decides which week is due")
+    sp.add_argument("--week", help="render this ISO week (YYYY-Www) instead of the due one; refused when not yet due")
+    sp.add_argument("--force", action="store_true", help="re-render an existing report from today's data, keeping its Decisions block")
+    narr = sp.add_mutually_exclusive_group()
+    narr.add_argument("--no-model", action="store_true", help="deterministic text only (the default when no --model-pack is given)")
+    narr.add_argument("--model-pack", help="JSON file with the model's fragments, with --from-pack or --fill-slots; refused as a whole on any unsafe line (exit 8)")
+    sp.add_argument("--queue-pack", help="JSON file the agent wrote from the queue (held, needs_mac, sender_holds, metrics)")
+    sp.add_argument("--pack-out", help="write the frozen data pack here")
+    sp.add_argument("--from-pack", help="render from a frozen data pack instead of collecting")
+    sp.add_argument("--fill-slots", action="store_true", help="replace the slot blocks of the existing file with --model-pack, nothing else")
+    sp.add_argument("--headline-out", help="write the headline, proposals and open items here (the mail body)")
+    sp.add_argument("--json", action="store_true", help="print a JSON summary")
     args = ap.parse_args(argv)
     for key, default in (("config", DEFAULT_CONFIG), ("apply", False), ("today", None)):
         if not hasattr(args, key):
@@ -93,6 +109,8 @@ def main(argv: list[str] | None = None) -> int:
         if parse_date(today) is None:
             raise PortfolioError(2, f"--today must be a real date in YYYY-MM-DD form, got {today!r}")
         git_dir = validate_git_dir(cfg) if args.command != "register" else None
+        if args.command == "weekly":
+            return run_weekly(cfg, args, today, git_dir, sys.stdout)
         if args.command == "lint":
             found = lint_vault(cfg, git_dir)
             for f in found:

@@ -1,0 +1,10 @@
+{
+ "held": [
+  {"id": 17, "subject": "# Fwd: a clip with a heading", "reason": "unknown_scope", "age": "3d"},
+  {"id": 21, "subject": "voice note | with a pipe", "reason": "todo_needs_target", "age": "1d"}
+ ],
+ "needs_mac": [{"id": 22, "subject": "pdf attached"}],
+ "sender_holds": 2,
+ "replies": 0,
+ "metrics": {"received": 9, "routed": 6, "median_route_minutes": 14, "needs_mac": 1, "dropped": 0}
+}
