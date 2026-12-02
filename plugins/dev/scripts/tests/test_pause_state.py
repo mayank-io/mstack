@@ -144,9 +144,26 @@ def test_write_rejects_unknown_mode(repo, state_root):
         ps.write(state_root, session="s", session_id="id", mode="sprint", cwd=repo, body="")
 
 
-def test_locate_falls_back_to_cwd_when_session_id_unknown(repo, state_root):
-    path = ps.write(state_root, session="s", session_id="id-1", mode="task", cwd=repo, body="")
+def test_locate_by_cwd_finds_a_state_that_names_no_session_id(repo, state_root):
+    path = ps.write(state_root, session="s", session_id=None, mode="task", cwd=repo, body="")
+    assert ps.read_frontmatter(path)["session_id"] is None
+    assert not (state_root / ".index").exists()
     assert ps.locate(state_root, cwd=repo) == path
+
+
+def test_locate_by_cwd_skips_a_state_that_belongs_to_a_session(repo, state_root):
+    ps.write(state_root, session="other", session_id="id-other", mode="task", cwd=repo, body="")
+    assert ps.locate(state_root, cwd=repo) is None
+
+
+def test_locate_with_a_known_id_never_returns_another_sessions_state(repo, state_root):
+    """Two sessions share one checkout: ours is already resumed, the other's is not."""
+    mine = ps.write(state_root, session="mine", session_id="id-mine", mode="task", cwd=repo, body="")
+    ps.mark_resumed(mine)
+    ps.write(state_root, session="other", session_id="id-other", mode="task", cwd=repo, body="")
+    ps.write(state_root, session="anonymous", session_id=None, mode="task", cwd=repo, body="")
+    assert ps.locate(state_root, session_id="id-mine", cwd=repo) is None
+    assert ps.locate(state_root, session_id="id-never-paused", cwd=repo) is None
 
 
 def test_locate_returns_none_when_nothing_is_paused(repo, state_root):
@@ -220,7 +237,7 @@ def test_write_refuses_a_dirty_worktree_in_the_second_repo(repo, other_repo, sta
 
 
 def test_locate_finds_state_from_any_recorded_repo(repo, other_repo, state_root):
-    path = ps.write(state_root, session="s", session_id="id", mode="task", repos=[repo, other_repo], body="")
+    path = ps.write(state_root, session="s", session_id=None, mode="task", repos=[repo, other_repo], body="")
     assert ps.locate(state_root, cwd=other_repo) == path
 
 
@@ -342,7 +359,7 @@ def test_cli_dirty_exits_one_and_lists_paths_on_stderr(repo):
 def test_cli_write_then_locate_then_verify_then_mark(repo, state_root, tmp_path):
     body = tmp_path / "body.md"
     body.write_text("## Queue\n\n1. x\n")
-    env = {**os.environ, "MK_PAUSE_ROOT": str(state_root)}
+    env = {**os.environ, "MSTACK_PAUSE_ROOT": str(state_root)}
     r = cli("write", "--session", "s", "--session-id", "id", "--mode", "milestone", "--cwd", str(repo), "--body", str(body), env=env)
     assert r.returncode == 0, r.stderr
     path = Path(r.stdout.strip())
@@ -357,8 +374,52 @@ def test_cli_write_then_locate_then_verify_then_mark(repo, state_root, tmp_path)
     assert r.returncode == 1 and r.stdout == ""
 
 
+def test_cli_locate_with_known_id_ignores_another_sessions_state_in_the_same_cwd(repo, state_root, tmp_path):
+    body = tmp_path / "body.md"
+    body.write_text("")
+    env = {**os.environ, "MSTACK_PAUSE_ROOT": str(state_root)}
+    r = cli("write", "--session", "other", "--session-id", "id-other", "--mode", "task", "--cwd", str(repo), "--body", str(body), env=env)
+    assert r.returncode == 0, r.stderr
+    r = cli("locate", "--session-id", "id-mine", "--cwd", str(repo), env=env)
+    assert r.returncode == 1 and r.stdout == ""
+    r = cli("locate", "--cwd", str(repo), env=env)
+    assert r.returncode == 1 and r.stdout == ""
+
+
+def test_cli_locate_without_id_finds_a_state_written_without_one(repo, state_root, tmp_path):
+    body = tmp_path / "body.md"
+    body.write_text("")
+    env = {**os.environ, "MSTACK_PAUSE_ROOT": str(state_root)}
+    r = cli("write", "--session", "s", "--mode", "task", "--cwd", str(repo), "--body", str(body), env=env)
+    assert r.returncode == 0, r.stderr
+    r = cli("locate", "--cwd", str(repo), env=env)
+    assert r.returncode == 0
+    assert Path(r.stdout.strip()).name == "RESUME.md"
+
+
+HOOK = SCRIPT.parents[1] / "hooks" / "session-resume.sh"
+
+
+def run_hook(state_root, payload):
+    env = {**os.environ, "MSTACK_PAUSE_ROOT": str(state_root), "CLAUDE_PLUGIN_ROOT": str(SCRIPT.parents[1])}
+    r = subprocess.run(["bash", str(HOOK)], input=json.dumps(payload), capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def test_resume_hook_stays_silent_about_another_sessions_state(repo, state_root):
+    ps.write(state_root, session="other", session_id="id-other", mode="task", cwd=repo, body="")
+    assert run_hook(state_root, {"session_id": "id-mine", "cwd": str(repo)}) == {}
+
+
+def test_resume_hook_announces_this_sessions_own_state(repo, state_root):
+    path = ps.write(state_root, session="mine", session_id="id-mine", mode="task", cwd=repo, body="")
+    out = run_hook(state_root, {"session_id": "id-mine", "cwd": str(repo)})
+    assert str(path) in out["hookSpecificOutput"]["additionalContext"]
+
+
 def test_cli_verify_exits_two_and_names_mismatch(repo, state_root, tmp_path):
-    env = {**os.environ, "MK_PAUSE_ROOT": str(state_root)}
+    env = {**os.environ, "MSTACK_PAUSE_ROOT": str(state_root)}
     wt = add_worktree(repo, "feat")
     body = tmp_path / "b.md"; body.write_text("")
     path = Path(cli("write", "--session", "s", "--session-id", "id", "--mode", "task", "--cwd", str(repo), "--body", str(body), env=env).stdout.strip())
@@ -370,7 +431,7 @@ def test_cli_verify_exits_two_and_names_mismatch(repo, state_root, tmp_path):
 
 
 def test_cli_write_takes_several_repos_and_owned_branches(repo, other_repo, state_root, tmp_path):
-    env = {**os.environ, "MK_PAUSE_ROOT": str(state_root)}
+    env = {**os.environ, "MSTACK_PAUSE_ROOT": str(state_root)}
     add_worktree(repo, "feat"); add_worktree(repo, "theirs"); add_worktree(other_repo, "feat")
     body = tmp_path / "b.md"; body.write_text("")
     r = cli("write", "--session", "s", "--session-id", "id", "--mode", "task",
@@ -382,7 +443,7 @@ def test_cli_write_takes_several_repos_and_owned_branches(repo, other_repo, stat
 
 
 def test_cli_verify_prints_warnings_but_exits_zero(repo, state_root, tmp_path):
-    env = {**os.environ, "MK_PAUSE_ROOT": str(state_root)}
+    env = {**os.environ, "MSTACK_PAUSE_ROOT": str(state_root)}
     add_worktree(repo, "feat")
     body = tmp_path / "b.md"; body.write_text("")
     path = cli("write", "--session", "s", "--session-id", "id", "--mode", "task", "--cwd", str(repo), "--body", str(body), env=env).stdout.strip()

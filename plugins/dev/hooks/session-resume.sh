@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SessionStart hook (matcher: resume). Fires on `claude --resume` / `--continue`.
-# If /dev:safe-pause left a RESUME.md for this session (by session id, else by cwd),
+# If /dev:safe-pause left a RESUME.md for this session (by session id; by cwd only
+# when no id is known, and then only a state that names no session of its own),
 # tell Claude to run /dev:safe-resume first. Otherwise output nothing and let
 # Claude Code's own resume proceed untouched.
 set -euo pipefail

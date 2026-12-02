@@ -26,7 +26,7 @@ Bring this session and every subagent it owns to a stop that `/dev:safe-resume` 
 - Every worktree this session or its agents own ends with a commit. If the work is not a real commit, make a labelled one: `wip(pause): <what is built> / <what is owed>`.
 - Nothing pushed, merged or landed. Never touch a primary main.
 - One-full-suite rule: do not start a full suite to "finish". A suite already running may complete.
-- Resume memory goes to `~/.local/state/mk-pause/<session-name>/RESUME.md`. Never `/tmp`.
+- Resume memory goes to `~/.local/state/mstack-pause/<session-name>/RESUME.md`. Never `/tmp`.
 
 ## Procedure
 

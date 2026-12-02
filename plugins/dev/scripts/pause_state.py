@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Durable pause state for /dev:safe-pause and /dev:safe-resume.
 
-State root: $MK_PAUSE_ROOT, default ~/.local/state/mk-pause (never /tmp).
+State root: $MSTACK_PAUSE_ROOT, default ~/.local/state/mstack-pause (never /tmp).
 Layout:
     <root>/<session-name>/RESUME.md     the resume memory (YAML frontmatter + markdown body)
     <root>/.index/<session-id>          one line: the session name (lets a hook find it by id)
@@ -16,10 +16,12 @@ What is recorded, per repo the session worked in:
 Subcommands (data on stdout, messages on stderr). --repo is repeatable; --cwd is its alias.
     snapshot      --repo DIR...                         JSON rows: every worktree with repo, branch, tip, dirty, primary
     dirty         --repo DIR... [--owned B...]          exit 1 and list dirty owned worktrees on stderr
-    write         --session NAME --session-id ID --mode task|milestone|project --repo DIR...
+    write         --session NAME [--session-id ID] --mode task|milestone|project --repo DIR...
                   [--owned BRANCH_OR_PATH...] --body FILE [--coordinator NAME] [--lander NAME]
                                                         refuses while an owned worktree is dirty; prints RESUME.md path
-    locate        [--session-id ID] [--cwd DIR]         print the un-resumed RESUME.md for this session, exit 1 if none
+    locate        [--session-id ID] [--cwd DIR]         print the un-resumed RESUME.md for this session, exit 1 if none.
+                                                        With an id: that session's state only, never another's in the
+                                                        same cwd. Without one: by cwd, states that name no session id
     verify        --resume PATH                         exit 2 naming owned worktrees whose tip moved, are dirty or gone;
                                                         primary-checkout changes print as warnings and exit 0
     mark-resumed  --resume PATH                         stamp resumed_at so locate stops returning it
@@ -36,7 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 MODES = ("task", "milestone", "project")
-DEFAULT_ROOT = Path.home() / ".local" / "state" / "mk-pause"
+DEFAULT_ROOT = Path.home() / ".local" / "state" / "mstack-pause"
 
 
 class DirtyWorktree(Exception):
@@ -44,7 +46,7 @@ class DirtyWorktree(Exception):
 
 
 def state_root() -> Path:
-    return Path(os.environ.get("MK_PAUSE_ROOT") or DEFAULT_ROOT)
+    return Path(os.environ.get("MSTACK_PAUSE_ROOT") or DEFAULT_ROOT)
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -193,7 +195,7 @@ def _now() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def write(root: Path, *, session: str, session_id: str, mode: str, body: str,
+def write(root: Path, *, session: str, session_id: str | None, mode: str, body: str,
           cwd: Path | None = None, repos: list[Path] | None = None, owned: list[str] | None = None,
           coordinator: str | None = None, lander: str | None = None) -> Path:
     if mode not in MODES:
@@ -213,7 +215,7 @@ def write(root: Path, *, session: str, session_id: str, mode: str, body: str,
     ]
     fields = {
         "session": session,
-        "session_id": session_id,
+        "session_id": session_id or None,
         "mode": mode,
         "paused_at": _now(),
         "resumed_at": None,
@@ -227,9 +229,10 @@ def write(root: Path, *, session: str, session_id: str, mode: str, body: str,
     session_dir.mkdir(parents=True, exist_ok=True)
     path = session_dir / "RESUME.md"
     path.write_text(_frontmatter(fields) + "\n" + body.rstrip("\n") + "\n", encoding="utf-8")
-    index = Path(root) / ".index"
-    index.mkdir(parents=True, exist_ok=True)
-    (index / session_id).write_text(session + "\n", encoding="utf-8")
+    if session_id:
+        index = Path(root) / ".index"
+        index.mkdir(parents=True, exist_ok=True)
+        (index / session_id).write_text(session + "\n", encoding="utf-8")
     return path
 
 
@@ -239,7 +242,13 @@ def _candidates(root: Path) -> list[Path]:
 
 
 def locate(root: Path, *, session_id: str | None = None, cwd: Path | None = None) -> Path | None:
-    """The un-resumed RESUME.md for this session: by session id first, then by cwd (newest pause wins)."""
+    """The un-resumed RESUME.md for this session.
+
+    With a session id, the id is the whole answer: the state indexed under it, or None. There is
+    no cwd fallback, because several sessions can share one checkout and the newest pause in that
+    cwd may be another session's. Without an id, the newest un-resumed state recorded for `cwd`
+    that names no session id of its own; a state that names one belongs to that session only.
+    """
     root = Path(root)
     if session_id:
         pointer = root / ".index" / session_id
@@ -247,12 +256,14 @@ def locate(root: Path, *, session_id: str | None = None, cwd: Path | None = None
             path = root / pointer.read_text().strip() / "RESUME.md"
             if path.is_file() and read_frontmatter(path).get("resumed_at") is None:
                 return path
+        return None
     if cwd:
         want = str(Path(cwd).resolve())
         def recorded(fm: dict) -> set[str]:
             return {fm.get("cwd")} | {r["path"] for r in fm.get("repos", [])}
         live = [p for p in _candidates(root)
-                if want in recorded(fm := read_frontmatter(p)) and fm.get("resumed_at") is None]
+                if want in recorded(fm := read_frontmatter(p))
+                and fm.get("resumed_at") is None and not fm.get("session_id")]
         if live:
             return max(live, key=lambda p: read_frontmatter(p)["paused_at"])
     return None
@@ -316,7 +327,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("snapshot"); repo_args(p, owned=False)
     p = sub.add_parser("dirty"); repo_args(p, owned=True)
     p = sub.add_parser("write")
-    p.add_argument("--session", required=True); p.add_argument("--session-id", required=True)
+    p.add_argument("--session", required=True)
+    p.add_argument("--session-id", help="omit only when the session cannot resolve its own id; such a state is found by cwd")
     p.add_argument("--mode", required=True, choices=MODES); repo_args(p, owned=True)
     p.add_argument("--body", required=True, help="markdown file with the resume sections")
     p.add_argument("--coordinator"); p.add_argument("--lander")
