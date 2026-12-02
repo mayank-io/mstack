@@ -7,12 +7,13 @@ A capture is one mail (or message) whose first line names a type and, optionally
     Todo, beta, #gtm: call the clerk.
     Clip: https://example.com/post
 
-``parse`` turns the first line and body into ``{type, scope, tags, title, url, body_clip, error}`` with no I/O.
+``parse`` turns the first line and body into ``{type, scope, tags, title, url, body_clip, body, error}`` with no I/O; ``parse_many``
+reads a whole mail as one capture per grammar line (subject first, then body lines) plus the bullet points between them.
 ``resolve`` maps a scope word to an area, a program page or a project page of the configured vault, by basename
 (with or without its prefix) and by ``aliases``; only ``type: project|program`` pages count. ``route`` combines the
 two with the routing matrix (plan §4.2): what is filed, what is held and why, where the note goes, and whether the
 clip needs the user's browser. ``log`` writes the capture's line into the day's daily note, creating the note from the
-vault's template when the day has not started yet. ``parse --correction`` reads the first unquoted line of a reply.
+vault's template when the day has not started yet. ``parse --correction`` reads the first unquoted line of a reply (M2); ``parse-corrections`` reads every line as a list (``parse_corrections``).
 
 Everything vault-specific comes from ``~/.mstack/project-portfolio/config.toml`` (``--config`` overrides); the
 optional ``[triage]`` table adds type aliases and target directories. stdlib only, Python >= 3.11. JSON on stdout.
@@ -49,6 +50,24 @@ INVISIBLE_RX = re.compile(r"[​-‍﻿]")
 WIKILINK_RX = re.compile(r"^\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]$")     # a scope typed as a link: [[Beta]], [[Project - Beta|Beta]] or [[Beta#Overview]]
 DROP_RX = re.compile(r"^drop(?:\s+(?:it|this))?[.!]*$", re.I)
 REASON_LIMIT = 80
+# parse_many (plan M3.5 §4.1): bullets, forwarded-mail markers, sign-offs, child addresses in replies
+BULLET_RX = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+")
+DROP_N_RX = re.compile(r"^drop(?:\s+(?:it|this))?(?:\s+(\d{1,4}(?:\s*(?:,|and|&)\s*\d{1,4})*))?[.!]*$", re.I)   # "drop", "drop it", "drop 2", "drop 2, 3", "drop 2 and 3"
+ACK_RX = re.compile(r"^(?:ok(?:ay)?|sounds good|great|perfect|got it|noted|will do|yes|\U0001F44D|\u2705)[\s,.!]*$", re.I)   # an acknowledgement is no correction
+IMAGE_LINE_RX = re.compile(r"^\[image:[^\]]*\]$", re.I)   # Gmail's text rendering of an inline image
+FORWARD_RX = re.compile(r"^(-{3,}\s?(Original|Forwarded) [Mm]essage|Begin forwarded message:)", re.I)
+EMAIL_RX = re.compile(r"(?<![\w.+-])[\w.+-]++@[\w-]++\.[\w.-]++")   # possessive: linear on a 100 KB "From:" line
+HEADER_LINE_RX = re.compile(r"^(Sent|Date|To|Subject|Cc):\s", re.I)
+OUTLOOK_SEP_RX = re.compile(r"^_{20,}$")
+QUOTE_ON_RX = re.compile(r"^On .{0,200}wrote:$", re.I)
+# a sign-off is the whole line: the word, punctuation, at most one short name after a comma ("thanks, -ab"); "Best idea is…" is content
+SIGNOFF_RX = re.compile(r"^(?:thanks|thank you|thx|thnx|cheers|(?:kind |best |warm )?regards|best(?: wishes)?)(?:[,.!]+\s*-?\s?\w{1,20}|[,.!]*)$|^-\w{1,3}$", re.I)
+NAME_LINE_RX = re.compile(r"^-?[A-Z][A-Za-z'.-]*(?: [A-Z][A-Za-z'.-]*)?$")   # "Alex", "Alex Smith", "-Alex": one or two Title Case words, never a bullet ("- Ravi"), so "drop it", "beta", "Put it in beta", "Call Ravi Tomorrow" stay
+SIG_TRAIL_RX = re.compile(r"^(?:[+(]?\d[\d ()./-]{6,}|\[image:[^\]]*\]|[A-Z][\w.&'-]*(?: [A-Z&][\w.&'-]*)*,\s*[A-Z].*)$")   # a phone, an inline image, "CEO, Example Inc" under a sign-off
+RESUME_RX = re.compile(r"^(?:(?:ok(?:ay)?|done|yes|all set)[,.!]?\s+)?(?:i'?m\s+|i\s+(?:have\s+|am\s+)?)?(?:signed|logged)\s+(?:back\s+)?in\b(?:[\s,.!]+(?:now|thanks|thank you))?[\s,.!]*$", re.I)
+NUMBERED_RX = re.compile(r"^(\d{1,4})([.)]?)\s+(\S.*)$")   # a longer number is text, not a child address
+POINT_JOIN_LIMIT = 2000
+BODY_TYPES = ("clip", "note", "lesson")   # types whose note carries the mail's own prose (a clip only when it has no link)
 
 # held codes: what the worker branches on; the matching text is for the user
 NO_TYPE, EMPTY_TITLE, EXTRA_WORD, CLIP_EMPTY = "no_type", "empty_title", "extra_word", "clip_without_content"
@@ -72,6 +91,8 @@ class ParsedCapture:
     error_code: str | None = None
     # the body was a URL and nothing else (a share sheet); the router may turn an unresolved scope into a clip
     share_candidate: bool = False
+    body: str = ""              # the normalised body text this capture carries (prose, forwarded mail), URLs included
+    inherited: bool = False     # parse_many: scope and tags copied from the subject; the model may replace them
 
 
 def clean_url(url: str) -> str:
@@ -134,12 +155,25 @@ def find_separator(first: str) -> re.Match[str] | None:
     return None
 
 
-def normalise(first_line: str, body: str) -> tuple[str, str, list[str]]:
+def _straight(s: str) -> str:
+    s = INVISIBLE_RX.sub("", s)
+    return s.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
+
+
+def clean_body(body: str | None, *, signature: bool = True) -> str:
+    """The body as the grammar reads it: straight quotes, no signature (``parse``; ``_body_lines`` handles signatures itself, so a
+    forward below one survives), no Gmail ``[image: …]`` lines, unwrapped links, dictated hashtags; line structure kept."""
+    text = _straight((body or "").replace("\r\n", "\n"))
+    if signature:
+        text = strip_signature(text)
+    text = "\n".join(ln for ln in text.split("\n") if not IMAGE_LINE_RX.match(ln.strip()))
+    text = re.sub(r"<(https?://[^>\s]+)>", r"\1", text)
+    return HASHTAG_WORD_RX.sub("#", text)
+
+
+def normalise(first_line: str, body: str, *, signature: bool = True) -> tuple[str, str, list[str]]:
     """Plan §4.1: straight quotes, forward and reply prefixes gone, dictated hashtags, unwrapped links, clean URLs in order; signatures dropped from the body."""
-    def straight(s: str) -> str:
-        s = INVISIBLE_RX.sub("", s)
-        return s.replace("‘", "'").replace("’", "'").replace("“", '"').replace("”", '"')
-    first = re.sub(r"\s+", " ", straight(first_line or "")).strip()   # doubled, tab and non-breaking spaces from dictation and phones
+    first = re.sub(r"\s+", " ", _straight(first_line or "")).strip()   # doubled, tab and non-breaking spaces from dictation and phones
     while True:
         stripped = PREFIX_RX.sub("", first, count=1)
         if stripped == first:
@@ -148,9 +182,7 @@ def normalise(first_line: str, body: str) -> tuple[str, str, list[str]]:
     first = re.sub(r"<(https?://[^>\s]+)>", r"\1", first)
     first = HASHTAG_WORD_RX.sub("#", first)
     first = first.strip() if URL_RX.fullmatch(first.strip()) else first.rstrip(" .").strip()
-    text = strip_signature(straight((body or "").replace("\r\n", "\n")))
-    text = re.sub(r"<(https?://[^>\s]+)>", r"\1", text)
-    text = HASHTAG_WORD_RX.sub("#", text)
+    text = clean_body(body, signature=signature)
     urls: list[str] = []
     for m in URL_RX.finditer(first + "\n" + text):
         u = clean_url(m.group(0))
@@ -227,22 +259,25 @@ def _split_head(remainder: str) -> tuple[str | None, list[str], str | None]:
     return scope, tags, None
 
 
-def _clip(title: str, url: str | None, *, scope: str | None = None, tags: list[str] | None = None, share: bool = False) -> ParsedCapture:
-    return ParsedCapture(type="clip", scope=scope, tags=tags or [], title=title, url=url, share_candidate=share)
+def _clip(title: str, url: str | None, *, scope: str | None = None, tags: list[str] | None = None, share: bool = False, body: str = "") -> ParsedCapture:
+    return ParsedCapture(type="clip", scope=scope, tags=tags or [], title=title, url=url, share_candidate=share, body=body)
 
 
 def parse(first_line: str, body: str, *, has_attachment: bool = False, attachment_name: str | None = None,
-          type_aliases: dict[str, list[str]]) -> ParsedCapture:
-    """Plan §4.1. The subject is the first line, or the first non-empty body line when the subject is empty."""
+          type_aliases: dict[str, list[str]], signature: bool = True, share: bool = True) -> ParsedCapture:
+    """Plan §4.1. The subject is the first line, or the first non-empty body line when the subject is empty. ``parse_many`` passes
+    ``signature=False`` (it has handled the sender's signature itself, so a forwarded thread is not cut at its own) and
+    ``share=False`` (a share sheet is decided before the children are parsed)."""
     subject_in, body_in = _select_first_line(first_line or "", body or "")
-    first, text, urls = normalise(subject_in, body_in)
+    first, text, urls = normalise(subject_in, body_in, signature=signature)
     body_text = URL_RX.sub("", text).strip()
-    body_is_only_url = bool(URL_RX.search(text)) and not body_text
+    body_is_only_url = share and bool(URL_RX.search(text)) and not body_text
+    text = text.strip()
     if URL_RX.fullmatch(first):   # a bare URL as the whole first line, checked before any separator
         url = clean_url(first)
-        return _clip(url, url)
+        return _clip(url, url, body=text)
     if has_attachment and attachment_name and first.casefold() == attachment_name.casefold():   # the mail app put the file name in the subject
-        return _clip(first, urls[0] if urls else None)
+        return _clip(first, urls[0] if urls else None, body=text)
     sep = find_separator(first)
     head, title = (first[:sep.start()], first[sep.end():].strip()) if sep else (first, "")
     ctype, remainder = _match_type(head.strip(), type_aliases)
@@ -252,10 +287,10 @@ def parse(first_line: str, body: str, *, has_attachment: bool = False, attachmen
             title = ""
     if ctype is None:
         if body_is_only_url:
-            return _clip(first or urls[0], urls[0], share=True)
+            return _clip(first or urls[0], urls[0], share=True, body=text)
         if has_attachment:
             title = first or (attachment_name or "")
-            return _clip(title, urls[0] if urls else None) if title else ParsedCapture(type="clip", error="empty title", error_code=EMPTY_TITLE)
+            return _clip(title, urls[0] if urls else None, body=text) if title else ParsedCapture(type="clip", error="empty title", error_code=EMPTY_TITLE)
         return ParsedCapture(error="no capture type", error_code=NO_TYPE)
     bare_head = not remainder.lstrip().startswith(",")   # "Idea Lab:" reads as a page title; "Idea, lab:" is grammar
     if sep is None and bare_head:   # no separator, no comma: whatever follows the type word is the title (plan g24)
@@ -268,8 +303,14 @@ def parse(first_line: str, body: str, *, has_attachment: bool = False, attachmen
         title, more = _pull_tags(title)
         tags = tags + [t for t in more if t not in tags]
     if ctype != "clip" and body_is_only_url and scope is None:   # share sheet: the page title happened to start with a type word (g21)
-        return _clip(first, urls[0], share=True)
+        return _clip(first, urls[0], share=True, body=text)
     url = urls[0] if urls else None
+    if ctype == "note":   # a clipping made of the mail's own text; the title alone is enough text for a one-line note
+        if not title and has_attachment:
+            return _clip(first or (attachment_name or ""), url, scope=scope, tags=tags, body=text)
+        if not title:
+            return ParsedCapture(type="note", scope=scope, tags=tags, error="empty title", error_code=EMPTY_TITLE)
+        return ParsedCapture(type="note", scope=scope, tags=tags, title=title, url=url, body_clip=bool(body_text), body=text)
     if ctype == "clip":
         if title and URL_RX.fullmatch(title):
             title = clean_url(title)
@@ -282,10 +323,302 @@ def parse(first_line: str, body: str, *, has_attachment: bool = False, attachmen
         if not title:   # "Clip:" over pasted text: a clipping needs a name
             return ParsedCapture(type="clip", scope=scope, tags=tags, error="empty title", error_code=EMPTY_TITLE)
         return ParsedCapture(type="clip", scope=scope, tags=tags, title=title, url=url, body_clip=url is None and not has_attachment and bool(body_text),
-                             share_candidate=body_is_only_url and scope is not None and bare_head)
+                             share_candidate=body_is_only_url and scope is not None and bare_head, body=text)
     if not title:
         return ParsedCapture(type=ctype, scope=scope, tags=tags, error="empty title", error_code=EMPTY_TITLE)
-    return ParsedCapture(type=ctype, scope=scope, tags=tags, title=title, url=url, share_candidate=body_is_only_url and scope is not None and bare_head)
+    return ParsedCapture(type=ctype, scope=scope, tags=tags, title=title, url=url, share_candidate=body_is_only_url and scope is not None and bare_head, body=text)
+
+
+# ------------------------------------------------------------- parse_many ----
+@dataclass
+class Point:
+    text: str
+    child: int          # 1-based index into Parsed.children
+
+
+@dataclass
+class Parsed:
+    children: list[ParsedCapture] = field(default_factory=list)
+    points: list[Point] = field(default_factory=list)
+    error: str | None = None
+    error_code: str | None = None
+
+
+def _grammar_line(core: str, type_aliases: dict[str, list[str]]) -> ParsedCapture | None:
+    """A body line is a capture when it is a URL alone, or a type word starts it and is followed by ',' or ':' and the line
+    parses to a type (plan M3.5 §4.1; a typed error such as "clip without content" is still a capture, a line that parses to
+    no type is prose). "Note that we…" is prose: the type word is there but the marker is not."""
+    first, _, _ = normalise(core, "")
+    if not first:
+        return None
+    if URL_RX.fullmatch(first):
+        return parse(first, "", type_aliases=type_aliases)
+    ctype, remainder = _match_type(first, type_aliases)
+    if ctype is None or remainder.lstrip()[:1] not in (",", ":"):
+        return None
+    cap = parse(first, "", type_aliases=type_aliases)
+    if cap.type is None and cap.error_code == EXTRA_WORD and find_separator(first):   # "Todo, beta, gamma: x" is a capture to hold and ask about; "Task, which is hard, is due" is prose
+        cap.type = ctype
+    return cap if cap.type is not None else None
+
+
+def _is_forward_header(lines: list[str], i: int) -> bool:
+    """``From:`` starts a forwarded or quoted mail only when it carries an address or a header block follows (Sent:, Date:, To:,
+    Subject: within three lines); "From: the call, two things" is the user's prose."""
+    st = lines[i].strip()
+    if not re.match(r"^From:\s", st, re.I):
+        return False
+    if EMAIL_RX.search(st):
+        return True
+    return any(HEADER_LINE_RX.match(lines[j].strip()) for j in range(i + 1, min(i + 4, len(lines))))
+
+
+def _strip_signoff(lines: list[str], aliases: dict[str, list[str]], is_content=None) -> list[str]:
+    """Trailing blank lines, then a sign-off (``thanks``, ``cheers``, ``best regards``, ``-ab``) with up to four signature lines after
+    it (Title Case names, a title with a comma, a phone, an inline image), go, repeatedly. Nothing else is touched: a one-word
+    bullet, a lowercase line such as ``drop it`` or ``signed in``, or a sentence that starts with "Best" is content."""
+    while True:
+        i = len(lines)
+        while i > 0 and not lines[i - 1].strip():
+            i -= 1
+        j, trail, names = i, 0, 0
+        while j > 0 and trail < 4 and not SIGNOFF_RX.match(lines[j - 1].strip()):
+            st = lines[j - 1].strip()
+            if BULLET_RX.match(lines[j - 1]) or _grammar_line(st, aliases) is not None or (is_content and is_content(st)):   # a bullet, a capture or a correction is never a signature line
+                break
+            if SIG_TRAIL_RX.match(st):
+                j, trail = j - 1, trail + 1
+            elif NAME_LINE_RX.match(st) and names < 2:   # at most two name lines (plan §4.1)
+                j, trail, names = j - 1, trail + 1, names + 1
+            else:
+                break
+        k = j
+        while k > 0 and not lines[k - 1].strip():
+            k -= 1
+        if k > 0 and SIGNOFF_RX.match(lines[k - 1].strip()):
+            lines = lines[:k - 1]
+            continue
+        if i > 0 and SIGNOFF_RX.match(lines[i - 1].strip()):
+            lines = lines[:i - 1]
+            continue
+        return lines[:i]
+
+
+def _marker_at(lines: list[str], i: int, *, forwarded_subject: bool) -> str | None:
+    """What line i starts, if anything: 'quote' (a > line), 'forward' (the rest is a forwarded mail), 'outlook' (a reply's
+    separator; a forward's when the subject said Fwd), 'on' (an ``On … wrote:`` header, possibly wrapped onto the next line)."""
+    st = lines[i].strip()
+    if st.startswith(">"):
+        return "quote"
+    if OUTLOOK_SEP_RX.match(st):
+        return "forward" if forwarded_subject else "outlook"
+    if FORWARD_RX.match(st) or _is_forward_header(lines, i):
+        return "forward"
+    nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+    if QUOTE_ON_RX.match(st) or (st.startswith("On ") and nxt and not nxt.startswith(">") and not QUOTE_ON_RX.match(nxt) and QUOTE_ON_RX.match(f"{st} {nxt}")):
+        return "on"   # a wrapped header is two lines that read as one; "On second thought, beta" above a real header is the user's
+    return None
+
+
+def _body_lines(body: str, aliases: dict[str, list[str]], *, forwarded_subject: bool = False, signoff: bool = True) -> tuple[list[str], str]:
+    """The lines the grammar scans and the forwarded text, if any. Quoted lines are dropped wherever they are; an ``On … wrote:``
+    header followed by ``>`` lines is dropped with them, one followed by unmarked text cuts the body (the rest is the quote); an
+    Outlook ``____`` separator cuts the body as a quote, or starts the forwarded text when the subject carried Fwd; a
+    forwarded-mail marker cuts it and the rest belongs to child 1 as its body; a signature (``-- ``, ``Sent from my …``) is
+    skipped up to the next marker, so a forward below an iPhone signature survives; trailing sign-offs go."""
+    lines = clean_body(body, signature=False).split("\n")
+    forwarded = ""
+    kept: list[str] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        st = ln.strip()
+        if not st:
+            kept.append(ln)
+            i += 1
+            continue
+        if SIGNATURE_RX.match(st):   # skip the signature block to the next marker; nothing in it is the user's text
+            j = next((j for j in range(i + 1, len(lines)) if _marker_at(lines, j, forwarded_subject=forwarded_subject)), None)
+            if j is None:
+                break
+            i = j
+            continue
+        marker = _marker_at(lines, i, forwarded_subject=forwarded_subject)
+        if marker == "quote":
+            i += 1
+            continue
+        if marker == "outlook":   # a reply quote: the header block and everything after it are the earlier mail
+            break
+        if marker == "forward":
+            forwarded = "\n".join(ln2 for ln2 in lines[i:] if not OUTLOOK_SEP_RX.match(ln2.strip())).strip()
+            break
+        if marker == "on":
+            nxt_i = i + 1 if QUOTE_ON_RX.match(st) else i + 2
+            while nxt_i < len(lines) and not lines[nxt_i].strip():
+                nxt_i += 1
+            if nxt_i < len(lines) and lines[nxt_i].strip().startswith(">"):
+                i = nxt_i   # the quote is marked: drop the header, the loop drops the > lines, what follows is the user's
+                continue
+            break   # an unmarked quote: nothing below is the user's
+        kept.append(ln)
+        i += 1
+    return (_strip_signoff(kept, aliases) if signoff else kept), forwarded
+
+
+def _classify_lines(lines: list[str], aliases: dict[str, list[str]]) -> list[tuple[str, str, ParsedCapture | None]]:
+    """Each non-blank body line as (kind, text, capture): kind is 'grammar', 'bullet' or 'prose'. Consecutive prose lines are one
+    paragraph; an indented continuation line belongs to the bullet above it."""
+    out: list[tuple[str, str, ParsedCapture | None]] = []
+    for ln in lines:
+        if not ln.strip():
+            if out and out[-1][0] == "prose":
+                out.append(("blank", "", None))
+            continue
+        m = BULLET_RX.match(ln)
+        core = ln[m.end():].strip() if m else ln.strip()
+        cap = _grammar_line(core, aliases)
+        if cap is not None:
+            out.append(("grammar", core, cap))
+        elif m:
+            out.append(("bullet", core, None))
+        elif ln[:1].isspace() and out and out[-1][0] == "bullet":   # a wrapped bullet
+            out[-1] = ("bullet", f"{out[-1][1]} {core}", None)
+        elif out and out[-1][0] == "prose":   # one paragraph; the body keeps the line breaks, a point reads it as one line
+            out[-1] = ("prose", f"{out[-1][1]}\n{core}", None)
+        else:
+            out.append(("prose", core, None))
+    return [x for x in out if x[0] != "blank"]
+
+
+def _more_lines(rest: list[str]) -> str:
+    n = len(rest)
+    joined = " / ".join(rest)
+    if len(joined) > POINT_JOIN_LIMIT:
+        joined = joined[:POINT_JOIN_LIMIT - 1] + "…"
+    return f"(and {n} more line{'s' if n != 1 else ''}: {joined})"
+
+
+def parse_many(subject: str, body: str, *, cfg: Config, has_attachment: bool = False, attachment_name: str | None = None) -> Parsed:
+    """Plan M3.5 §4.1: one capture per grammar line, the subject first; bullet lines that are not grammar are points on the
+    preceding child; prose goes into the body of every child and is also a point when the child's type carries no text of its
+    own (a clip with a link, an idea, a todo); a URL child with no scope or tags of its own inherits the subject's. At most
+    ``[capture].max_children`` children (the overflow lines are points, placed first, capped at ``max_points`` on their own) and
+    ``max_points`` points."""
+    aliases = cfg.triage.type_aliases
+    forwarded_subject = bool(re.match(r"\s*fwd?\s*:", subject or "", re.I))
+    if _blank(subject or ""):   # the first body line stands in for the subject, after quotes, images and signatures are gone; its bullet marker is not part of it
+        lines, forwarded = _body_lines(body or "", aliases, forwarded_subject=forwarded_subject)
+        idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
+        subj_line = BULLET_RX.sub("", lines[idx].strip(), count=1).strip() if idx is not None else ""
+        lines = lines[idx + 1:] if idx is not None else []
+    else:
+        subj_line = subject or ""
+        lines, forwarded = _body_lines(body or "", aliases, forwarded_subject=forwarded_subject)
+    head = parse(subj_line, "", has_attachment=has_attachment, attachment_name=attachment_name, type_aliases=aliases)
+    if head.type is None and head.error_code == EXTRA_WORD and find_separator(normalise(subj_line, "")[0]):
+        head.type = _match_type(normalise(subj_line, "")[0], aliases)[0]   # held and asked about as a capture, never demoted to a point
+    subject_is_grammar = head.type is not None
+    items = _classify_lines(lines, aliases)
+    if subject_is_grammar and items and items[0][0] == "grammar" and normalise(items[0][1], "")[0] == normalise(subj_line, "")[0]:
+        items = items[1:]   # iOS Notes mails the first line as the subject and again as the body's first line: one capture
+    for i, (kind, core, cap) in enumerate(items):   # a body-line note with nothing under it is the user's remark, read in order
+        nxt = items[i + 1][0] if i + 1 < len(items) else "grammar"
+        if kind == "grammar" and cap is not None and cap.type == "note" and nxt == "grammar":
+            items[i] = ("bullet", core, None)
+    url_items = [x for x in items if x[0] == "grammar" and x[2] is not None and x[2].type == "clip" and x[2].url and URL_RX.fullmatch(x[1])]
+    grammar_items = [x for x in items if x[0] == "grammar"]
+    other_items = [x for x in items if x[0] != "grammar"]
+    attached_url = ""
+    if head.type == "clip" and head.url is None and head.error_code != EXTRA_WORD and url_items and grammar_items[0] is url_items[0]:   # "Clip: title" over its link, before any other capture
+        attached_url = url_items[0][1]
+        items = [x for x in items if x is not url_items[0]]
+        grammar_items = [x for x in grammar_items if x is not url_items[0]]
+        url_items = url_items[1:]
+    only_urls = bool(url_items) and len(url_items) == len(grammar_items)
+    share_sheet = (not attached_url and only_urls and head.error_code != EXTRA_WORD
+                   and ((not subject_is_grammar and (len(url_items) == 1 or not other_items))
+                        or (subject_is_grammar and len(url_items) == 1 and head.type != "clip" and not other_items
+                            and (head.scope is None or parse(subj_line, url_items[0][1], type_aliases=aliases).share_candidate))))
+    if (not subject_is_grammar and not grammar_items) or share_sheet:
+        # one capture, read as parse always has: no grammar anywhere, or a page title (typed or not) over its link(s) (g21, g22)
+        if share_sheet:
+            text = "\n".join(x[1] for x in grammar_items).strip()
+        else:
+            text = "\n".join(([attached_url] if attached_url else []) + lines + ([forwarded] if forwarded else [])).strip()
+        cap = parse(subj_line, text, has_attachment=has_attachment, attachment_name=attachment_name, type_aliases=aliases, signature=False)
+        if cap.type is None:
+            return Parsed(error=cap.error, error_code=cap.error_code)
+        if share_sheet and forwarded:
+            cap.body = (cap.body + "\n\n" + forwarded).strip()
+        points = [Point(" ".join(x[1].split("\n")), 1) for x in other_items] if share_sheet else []
+        return Parsed(children=[cap], points=points)
+    # several captures: the subject is child 1 when it is grammar, else a point on child 1
+    sources: list[dict] = []      # first, body lines, is_subject, type, has link
+    points: list[tuple[str, int]] = []
+    overflow: list[str] = []
+    seen_urls: set[str] = set()
+    if subject_is_grammar:
+        sources.append({"first": subj_line, "body": [attached_url] if attached_url else [], "subject": True, "type": head.type, "link": bool(head.url or attached_url)})
+        if head.url:
+            seen_urls.add(clean_url(head.url))
+        if attached_url:
+            seen_urls.add(clean_url(attached_url))
+    else:
+        points.append((normalise(subj_line, "")[0], 1))
+    max_children = cfg.capture.max_children
+    for kind, core, cap in items:
+        if kind == "grammar" and cap is not None:
+            if cap.url and URL_RX.fullmatch(core):
+                key = clean_url(cap.url)
+                if key in seen_urls:
+                    continue
+                seen_urls.add(key)
+            if len(sources) < max_children:
+                sources.append({"first": core, "body": [], "subject": False, "type": cap.type, "link": bool(cap.url), "bare_url": bool(URL_RX.fullmatch(core))})
+            else:
+                overflow.append(core)
+            continue
+        flat = " ".join(core.split("\n"))
+        if overflow:   # under an overflowed capture: the lines stay with it, never with the last kept child
+            overflow[-1] = f"{overflow[-1]} / {flat}"
+            continue
+        current = max(len(sources), 1)
+        if sources:
+            sources[-1]["body"].append(f"- {core}" if kind == "bullet" else core)
+        if sources and sources[-1]["type"] == "note" and kind == "bullet":   # a note's bullets are its text, not remarks about it
+            continue
+        takes_prose = bool(sources) and sources[-1]["type"] in BODY_TYPES and not (sources[-1]["type"] == "clip" and sources[-1]["link"])
+        if kind == "bullet" or not takes_prose:
+            points.append((flat, current))
+    children: list[ParsedCapture] = []
+    for src in sources:
+        is_subject = src["subject"]
+        own_text = "\n".join(src["body"])
+        text = (own_text + ("\n\n" + forwarded if forwarded and is_subject else "")).strip()
+        cap = parse(src["first"], text, has_attachment=has_attachment and is_subject, attachment_name=attachment_name if is_subject else None,
+                    type_aliases=aliases, signature=False, share=False)
+        if cap.type is None and cap.error_code == EXTRA_WORD:
+            cap.type = src["type"]
+        if forwarded and is_subject and cap.url and not src["link"] and cap.url not in [clean_url(u) for u in URL_RX.findall(src["first"] + "\n" + own_text)]:
+            stolen, cap.url = cap.url, None   # the forwarded mail's links are text, never the capture's link
+            if cap.type in ("clip", "note"):
+                if cap.title == stolen:   # "Fwd: Clip:" with no title took the link as its name
+                    cap.title = attachment_name if has_attachment and attachment_name else ""
+                    cap.body_clip, cap.error, cap.error_code = False, ("empty title" if not cap.title else None), (EMPTY_TITLE if not cap.title else None)
+                else:
+                    cap.body_clip, cap.error, cap.error_code = not (cap.type == "clip" and has_attachment), None, None
+        if not is_subject and src.get("bare_url") and cap.type == "clip" and cap.url and cap.scope is None and not cap.tags and children and (children[0].scope or children[0].tags) and sources[0]["subject"]:
+            cap.scope, cap.tags, cap.inherited = children[0].scope, list(children[0].tags), True
+        children.append(cap)
+    max_points = cfg.capture.max_points
+    if len(points) > max_points:
+        text, child = points[max_points - 1]
+        rest = [t for t, _ in points[max_points:]]
+        points = points[:max_points - 1] + [(f"{text} {_more_lines(rest)}", child)]
+    if len(overflow) > max_points:
+        overflow = overflow[:max_points - 1] + [f"{overflow[max_points - 1]} {_more_lines(overflow[max_points:])}"]
+    points = [(core, len(children)) for core in overflow] + points
+    return Parsed(children=children, points=[Point(t, c) for t, c in points])
 
 
 # ------------------------------------------------------------ corrections ----
@@ -306,9 +639,11 @@ def strip_reply(body: str) -> str:
 
 @dataclass
 class Correction:
-    mode: str                  # 'none' | 'drop' | 'type' | 'scope' | 'line' | 'error'
+    mode: str                  # 'none' | 'drop' | 'type' | 'scope' | 'line' | 'error' | 'resume' | 'add' | 'point'
     value: str
     scope: str | None = None   # with mode 'type': "Idea, beta" names the type and the scope at once
+    child: int | None = None   # parse_corrections: "drop 2", "2 gamma" aim at child 2 of the mail
+    capture: dict | None = None   # mode 'add': the parsed grammar line (a ParsedCapture as a dict)
 
 
 def parse_correction(text: str, type_aliases: dict[str, list[str]]) -> Correction:
@@ -327,6 +662,116 @@ def parse_correction(text: str, type_aliases: dict[str, list[str]]) -> Correctio
         scope, _tags, err = _split_head(remainder)   # the one head grammar: "Idea, beta", "todo beta", "Idea, #t"
         return Correction("error", err) if err else Correction("type", ctype, scope=scope)
     return Correction("scope", first)
+
+
+def _classify_reply_line(line: str, cfg: Config, pages, *, for_child: bool = False) -> Correction:
+    """One reply line on its own: drop, a type head, a full grammar line or a URL (``add``), a word that resolves to an area or a
+    page or is ambiguous between pages (``scope``, so the worker asks), else a point for the model."""
+    aliases = cfg.triage.type_aliases
+    def resolves(word: str) -> bool:
+        link = WIKILINK_RX.match(word)
+        res = resolve(link.group(1).strip() if link else word, cfg, pages=pages)
+        return res.kind != "none" or res.error_code in (AMBIGUOUS_SCOPE, PAGE_FAULT, ARCHIVED, COMPLETED)   # a closed page is still an answer to hold on
+    m = DROP_N_RX.match(line)
+    if m:
+        if not m.group(1):
+            return Correction("drop", DROP_WORD)
+        ns = [int(x) for x in re.findall(r"\d+", m.group(1))]
+        if 0 in ns:
+            return Correction("error", "there is no child 0")
+        return Correction("drop", DROP_WORD, child=ns[0]) if len(ns) == 1 else Correction("drop", DROP_WORD, child=ns[0], capture={"children": ns})
+    if URL_RX.fullmatch(line):
+        return Correction("add", line, capture=asdict(parse(line, "", type_aliases=aliases)))
+    ctype, remainder = _match_type(line, aliases)
+    if ctype is not None:
+        if find_separator(line) and remainder.lstrip()[:1] in (",", ":"):   # "Idea, beta: t"; "Note that it slipped. Tell A." is a sentence
+            p = parse(line, "", has_attachment=for_child, type_aliases=aliases)   # a child's line keeps the child's content
+            return Correction("add", line, capture=asdict(p)) if p.error is None else Correction("error", p.error)
+        rest = remainder.strip()
+        if not rest:
+            return Correction("type", ctype)
+        if rest.startswith(","):   # "Idea, beta": the comma is the scope marker
+            scope, _tags, err = _split_head(remainder)
+            return Correction("error", err) if err else Correction("type", ctype, scope=scope)
+        if resolves(rest):   # "todo beta": one word that is a page or an area
+            scope, _tags, err = _split_head(remainder)
+            if not err:
+                return Correction("type", ctype, scope=scope)
+        return Correction("point", line)   # "Note that the deck slipped": a sentence that happens to start with a type word
+    link = WIKILINK_RX.match(line)
+    word = link.group(1).strip() if link else line
+    if resolves(word):
+        return Correction("scope", word)
+    return Correction("point", line)
+
+
+def parse_corrections(text: str, cfg: Config) -> list[Correction]:
+    """Plan M3.5 §4.1: every unquoted line of a reply is a correction. ``signed in`` resumes the login-walled children;
+    ``drop [n]``; ``<n> <rest>`` (also ``<n>.``, ``<n>)``) aims ``rest`` at child n when it is drop, a type, an alias, a URL or a
+    grammar line and is a point otherwise; a bare line is drop, a type, a grammar line (``add``), an alias (``scope``) or a
+    point. Quoted text is skipped wherever it is; sign-offs are not corrections; an empty reply is ``[none]``."""
+    raw_lines, _forwarded = _body_lines(text, cfg.triage.type_aliases, signoff=False)   # a forwarded mail inside a reply is not a correction
+    def is_correction(st: str) -> bool:
+        first, _, _ = normalise(st, "")
+        return bool(first) and (bool(RESUME_RX.match(first)) or bool(DROP_N_RX.match(first)) or _classify_reply_line(first, cfg, None).mode != "point")
+    lines = _strip_signoff(raw_lines, cfg.triage.type_aliases, is_correction)
+    trailing = [ln.strip() for ln in raw_lines[len(lines):] if SIGNOFF_RX.match(ln.strip())]   # "thanks, beta" at the end still carries its word
+    out: list[Correction] = []
+    pages = None
+    for raw in lines + trailing:
+        st = raw.strip()
+        if not st:
+            continue
+        m = BULLET_RX.match(st)
+        if m and not st[0].isdigit():   # a dash or dot bullet is decoration; a number is a child address, read below
+            st = st[m.end():].strip()
+        first, _, _ = normalise(st, "")
+        if not first:
+            continue
+        if RESUME_RX.match(first):
+            out.append(Correction("resume", "signed in"))
+            continue
+        if ACK_RX.match(first):   # "ok", "sounds good" are no corrections
+            continue
+        if SIGNOFF_RX.match(first):   # "thanks", "thanks, Alex" are no corrections; "thanks, beta" and "Thanks, drop" carry one
+            tail = re.sub(r"^[A-Za-z ]+?[,.!]+\s*", "", first).strip()
+            if not tail or tail == first or ACK_RX.match(tail):
+                continue
+            if pages is None:
+                pages = collect_pages(cfg)
+            c = _classify_reply_line(tail, cfg, pages)
+            if c.mode in ("drop", "type", "scope"):
+                out.append(c)
+            continue
+        if pages is None and not DROP_N_RX.match(first):
+            pages = collect_pages(cfg)
+        m = NUMBERED_RX.match(first)
+        if m and not DROP_N_RX.match(first):
+            n, mark, rest = int(m.group(1)), m.group(2), m.group(3)
+            c = _classify_reply_line(rest, cfg, pages, for_child=True)
+            if c.mode == "point":
+                out.append(Correction("point", rest if mark else first))   # "1. text" is numbering; "2 more ideas" is a sentence
+                continue
+            if n < 1:
+                out.append(Correction("error", "there is no child 0"))
+                continue
+            others = [x for x in ((c.capture or {}).get("children") or []) if x != n] if c.mode == "drop" else []
+            if (c.child is not None and c.child != n) or others:
+                out.append(Correction("error", f"two child numbers in '{_quote(first)}'"))
+                continue
+            if c.mode == "drop":
+                c.capture = None
+            c.child = n
+            if c.mode == "add":
+                c.mode, c.capture = "line", None
+            out.append(c)
+            continue
+        c = _classify_reply_line(first, cfg, pages)
+        if c.mode == "drop" and c.capture and "children" in c.capture:   # "drop 2, 3": one drop per child
+            out.extend(Correction("drop", DROP_WORD, child=n) for n in c.capture["children"])
+            continue
+        out.append(c)
+    return out or [Correction("none", "")]
 
 
 # --------------------------------------------------------------- resolver ----
@@ -359,14 +804,14 @@ def _norm(s: str) -> str:
     return " ".join(s.casefold().split())
 
 
-def resolve(scope: str | None, cfg: Config) -> Resolution:
+def resolve(scope: str | None, cfg: Config, pages=None) -> Resolution:
     """Plan §4.2. Areas win over pages; a page matches by basename, basename without its prefix, or any alias (case-insensitive)."""
     if scope is None or not scope.strip():
         return Resolution()
     key = _norm(scope)
     if key in (_norm(a) for a in cfg.areas):
         return Resolution(kind="area", area=next(a for a in cfg.areas if _norm(a) == key))
-    pages, findings = collect_pages(cfg)
+    pages, findings = collect_pages(cfg) if pages is None else pages
     hits = []
     for page in pages:
         names = {_norm(page.basename)}
@@ -411,7 +856,7 @@ def resolve(scope: str | None, cfg: Config) -> Resolution:
 
 
 # ----------------------------------------------------------------- router ----
-TARGET_DIRS = {"todo": "tasks_dir", "idea": "ideas_dir", "lesson": "lessons_dir", "bizidea": "biz_ideas_dir"}
+TARGET_DIRS = {"todo": "tasks_dir", "idea": "ideas_dir", "lesson": "lessons_dir", "bizidea": "biz_ideas_dir", "note": "clippings_dir"}
 
 
 def target_dir_for(cfg: Config, capture_type: str | None) -> str | None:
@@ -490,8 +935,8 @@ def format_capture_line(kind: str | None, note: str | None, target: str | None, 
         return f"- capture | held | {kind or '?'} | {safe_reason(held_reason)} | item {item_id} | {by}"
     if kind is None or not note:
         raise PortfolioError(2, "a filed capture needs a kind and a note")
-    if kind == "clip":
-        raise PortfolioError(2, "clips are logged by their ingest line; log takes clip only with --held")
+    if kind in ("clip", "note"):
+        raise PortfolioError(2, "clips are logged by their ingest line; log takes clip and note only with --held")
     note = _check_field("note", note)
     if not note:
         raise PortfolioError(2, "note may not be blank")
@@ -539,13 +984,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="triage.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help=f"config file (default {DEFAULT_CONFIG})")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("parse", "route"):
+    for name in ("parse", "parse-many", "parse-corrections", "route"):
         sp = sub.add_parser(name)
         sp.add_argument("--subject", default="")
         sp.add_argument("--body-file", help="file with the body; '-' for stdin")
         sp.add_argument("--attachment", nargs="?", const="", default=None, metavar="NAME", help="an attachment is present (optionally its file name)")
         if name == "parse":
-            sp.add_argument("--correction", action="store_true", help="read the body as a reply and print {mode, value, scope}")
+            sp.add_argument("--correction", action="store_true", help="read the body's first unquoted line as a reply and print {mode, value, scope} (M2 shape)")
     sp = sub.add_parser("resolve")
     sp.add_argument("scope")
     sp = sub.add_parser("log")
@@ -571,9 +1016,16 @@ def main(argv: list[str] | None = None) -> int:
                 raise PortfolioError(2, "--correction needs --body-file (the reply text)")
             body = _read_body(args)
             if args.correction:
-                out = asdict(parse_correction(body, cfg.triage.type_aliases))
+                c = parse_correction(body, cfg.triage.type_aliases)
+                out = {"mode": c.mode, "value": c.value, "scope": c.scope}
             else:
                 out = asdict(parse(args.subject, body, has_attachment=args.attachment is not None, attachment_name=args.attachment or None, type_aliases=cfg.triage.type_aliases))
+        elif args.cmd == "parse-corrections":
+            if args.body_file is None:
+                raise PortfolioError(2, "parse-corrections needs --body-file (the reply text)")
+            out = [asdict(c) for c in parse_corrections(_read_body(args), cfg)]
+        elif args.cmd == "parse-many":
+            out = asdict(parse_many(args.subject, _read_body(args), cfg=cfg, has_attachment=args.attachment is not None, attachment_name=args.attachment or None))
         elif args.cmd == "route":
             out = asdict(route(args.subject, _read_body(args), cfg, has_attachment=args.attachment is not None, attachment_name=args.attachment or None))
         elif args.cmd == "resolve":

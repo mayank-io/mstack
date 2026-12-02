@@ -2112,6 +2112,23 @@ def test_config_note_vocab_override_required_words_and_typos(tmp_path):
     assert "lists a word twice" in str(e.value)
 
 
+def test_config_capture_section_defaults_overrides_and_rejects(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    c = load(cfg)
+    assert (c.capture.max_children, c.capture.max_points, c.capture.digest) == (6, 20, "off")
+    assert c.triage.clippings_dir == "Clippings" and c.triage.type_aliases["note"] == ["note", "notes"]
+    base = cfg.read_text()
+    cfg.write_text(base + '\n[capture]\nmax_children = 3\ndigest = "daily"\n')
+    c = load(cfg)
+    assert (c.capture.max_children, c.capture.max_points, c.capture.digest) == (3, 20, "daily")
+    for snippet, msg in [("[capture]\nmax_children = 0\n", "positive integer"), ("[capture]\nmax_points = true\n", "positive integer"),
+                         ('[capture]\ndigest = "weekly"\n', "digest must be one of"), ("[capture]\nbogus = 1\n", "unknown keys"), ('[capture]\nmax_points = "20"\n', "positive integer")]:
+        cfg.write_text(base + "\n" + snippet)
+        with pytest.raises(pc.PortfolioError) as e:
+            load(cfg)
+        assert e.value.code == 2 and msg in str(e.value), snippet
+
+
 def test_config_statuses_for_unknown_type(tmp_path):
     vault, cfg = make_vault(tmp_path)
     with pytest.raises(pc.PortfolioError):

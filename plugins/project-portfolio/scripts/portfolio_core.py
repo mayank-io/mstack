@@ -34,14 +34,21 @@ TRIAGE_DEFAULTS = {
         "bizidea": ["bizidea", "biz idea", "business idea"],
         "lesson": ["lesson", "lesson learned"],
         "todo": ["todo", "to do", "to-do", "task"],
+        "note": ["note", "notes"],
     },
     "tasks_dir": "Notes/Projects/Tasks",
     "ideas_dir": "Notes/Projects/Ideas",
     "lessons_dir": "Notes/Projects/Lessons",
     "biz_ideas_dir": "Notes",
+    "clippings_dir": "Clippings",
     "daily_template": "Templates/Daily Note Template.md",
 }
 CAPTURE_TYPES = tuple(TRIAGE_DEFAULTS["type_aliases"])
+# [capture] is optional (M3.5): how one mail splits into children and points.
+CAPTURE_DEFAULTS = {"max_children": 6, "max_points": 20, "digest": "off"}
+CAPTURE_INT_KEYS = ("max_children", "max_points")
+CAPTURE_CEILINGS = {"max_children": 50, "max_points": 200}   # a receipt must stay readable; digest is read from phase 8d on
+CAPTURE_DIGEST_VALUES = ("off", "daily")
 # [weekly] and the per-type vocabularies are optional (M3): these defaults apply when the section or a key is absent.
 WEEKLY_DEFAULTS = {
     "dir": "Notes/Projects/Weekly",
@@ -60,7 +67,7 @@ NOTE_VOCAB_DEFAULTS = {
 }
 NOTE_TYPES = ("idea", "task", "lesson")
 PLAIN_WORD_RX = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _./-]*")
-TRIAGE_PATH_KEYS = ("tasks_dir", "ideas_dir", "lessons_dir", "biz_ideas_dir", "daily_template")
+TRIAGE_PATH_KEYS = ("tasks_dir", "ideas_dir", "lessons_dir", "biz_ideas_dir", "clippings_dir", "daily_template")
 RESERVED_ALIAS_WORDS = ("drop",)   # a correction's first word; an alias could never be typed
 UMASK = os.umask(0)
 os.umask(UMASK)   # read the process umask once; mkstemp creates 0600 files, new pages should match touch(1)
@@ -142,7 +149,15 @@ class TriageConfig:
     ideas_dir: str
     lessons_dir: str
     biz_ideas_dir: str
+    clippings_dir: str
     daily_template: str
+
+
+@dataclass
+class CaptureConfig:
+    max_children: int
+    max_points: int
+    digest: str
 
 
 @dataclass
@@ -172,6 +187,7 @@ class Config:
     inputs_heading: str
     triage: TriageConfig = field(default_factory=lambda: load_triage_section({}))
     weekly: WeeklyConfig = field(default_factory=lambda: load_weekly_section({}))
+    capture: CaptureConfig = field(default_factory=lambda: load_capture_section({}))
     task_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["task_statuses"]))
     idea_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["idea_statuses"]))
     lesson_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["lesson_statuses"]))
@@ -226,7 +242,26 @@ def load_triage_section(data: dict, areas: list[str] = ()) -> TriageConfig:
             if w in seen and seen[w] != t:
                 raise PortfolioError(2, f"config triage.type_aliases: {w!r} is listed under both {seen[w]} and {t}")
             seen[w] = t
-    return TriageConfig(aliases, dirs["tasks_dir"], dirs["ideas_dir"], dirs["lessons_dir"], dirs["biz_ideas_dir"], dirs["daily_template"])
+    return TriageConfig(aliases, dirs["tasks_dir"], dirs["ideas_dir"], dirs["lessons_dir"], dirs["biz_ideas_dir"], dirs["clippings_dir"], dirs["daily_template"])
+
+
+def load_capture_section(data: dict) -> CaptureConfig:
+    """The optional ``[capture]`` table merged over CAPTURE_DEFAULTS: positive integers and a digest word."""
+    if not isinstance(data, dict):
+        raise PortfolioError(2, "config [capture] must be a table")
+    unknown = set(data) - set(CAPTURE_DEFAULTS)
+    if unknown:
+        raise PortfolioError(2, f"config [capture] has unknown keys: {', '.join(sorted(unknown))}")
+    ints = {}
+    for key in CAPTURE_INT_KEYS:
+        val = data.get(key, CAPTURE_DEFAULTS[key])
+        if isinstance(val, bool) or not isinstance(val, int) or not 1 <= val <= CAPTURE_CEILINGS[key]:
+            raise PortfolioError(2, f"config capture.{key} must be a positive integer up to {CAPTURE_CEILINGS[key]}, got {val!r}")
+        ints[key] = val
+    digest = data.get("digest", CAPTURE_DEFAULTS["digest"])
+    if digest not in CAPTURE_DIGEST_VALUES:
+        raise PortfolioError(2, f"config capture.digest must be one of {', '.join(CAPTURE_DIGEST_VALUES)}, got {digest!r}")
+    return CaptureConfig(digest=digest, **ints)
 
 
 def load_weekly_section(data: dict) -> WeeklyConfig:
@@ -337,9 +372,10 @@ def load_config(path: Path) -> Config:
         if wdir == other or wdir.is_relative_to(other) or other.is_relative_to(wdir):
             raise PortfolioError(2, f"config weekly.dir {weekly.weekly_dir!r} overlaps triage.{name} {getattr(triage, name)!r}; the weekly files and the note dirs must be disjoint")
     note_vocab = load_note_vocab(voc)
+    capture = load_capture_section(data.get("capture", {}))
     return Config(vault, str(v["git_dir"]), v["projects_dir"], v["archived_dir"], v["daily_notes_dir"],
                   v["daily_notes_heading"], v["register_page"], p["project_prefix"], p["program_prefix"],
-                  list(voc["statuses"]), list(voc["areas"]), voc["history_heading"], voc["inputs_heading"], triage, weekly,
+                  list(voc["statuses"]), list(voc["areas"]), voc["history_heading"], voc["inputs_heading"], triage, weekly, capture,
                   note_vocab["task_statuses"], note_vocab["idea_statuses"], note_vocab["lesson_statuses"], note_vocab["bys"])
 
 

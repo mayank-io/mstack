@@ -310,6 +310,352 @@ def test_parse_correction(cid, text, expect):
     assert (got.mode, got.value, got.scope) == expect
 
 
+# -------------------------------------------------------- parse_many (M3.5) ----
+X1, X2, X3 = "https://x.com/u/status/1", "https://x.com/u/status/2", "https://x.com/u/status/3"
+MANY = [
+    # id, subject, body, kwargs, [(type, scope, title, url, inherited)], [(point text, child)], error
+    ("m1", "Idea, alpha: clipper model", "", {}, [("idea", "alpha", "clipper model", None, False)], [], None),
+    ("m2", "Note, beta: add to launch checklist", "first line\nsecond line\nthird line", {}, [("note", "beta", "add to launch checklist", None, False)], [], None),
+    ("m3", "Clip: Post by a founder", f"{X1}\n\nthnx, -ab", {}, [("clip", None, "Post by a founder", X1, False)], [], None),
+    ("m4", "Idea, alpha: clipper model", "- compare with the deck\n- this contradicts the owner", {}, [("idea", "alpha", "clipper model", None, False)],
+     [("compare with the deck", 1), ("this contradicts the owner", 1)], None),
+    ("m5", "Todo, beta: send the deck", f"Idea, alpha: clipper model\n{X1}", {},
+     [("todo", "beta", "send the deck", None, False), ("idea", "alpha", "clipper model", None, False), ("clip", "beta", X1, X1, True)], [], None),
+    ("m6", "Thoughts on the week", f"- Todo, beta: send the deck\n- the pricing page needs work\n- {X2}", {},
+     [("todo", "beta", "send the deck", None, False), ("clip", None, X2, X2, False)], [("Thoughts on the week", 1), ("the pricing page needs work", 1)], None),
+    ("m7", X3, "", {}, [("clip", None, X3, X3, False)], [], None),
+    ("m8", "Clip: deck", "some prose about the deck", dict(has_attachment=True, attachment_name="deck.pdf"), [("clip", None, "deck", None, False)], [], None),
+    ("m9", "Lesson: measure age from entry into the state", "moment: the queue review", {}, [("lesson", None, "measure age from entry into the state", None, False)], [], None),
+    ("m10", "", "Idea, gamma: tool calls\nIdea, delta: checkpoint import", {}, [("idea", "gamma", "tool calls", None, False), ("idea", "delta", "checkpoint import", None, False)], [], None),
+    ("m11", "hello", "nothing parseable here", {}, [], [], "no capture type"),
+    ("m13", "Idea, alpha: x", "On Mon, Dec 1, 2026 at 9:00 AM Portfolio <q@example.com> wrote:\n> Could not file item 7\n> Received: x\n\n- one more point", {},
+     [("idea", "alpha", "x", None, False)], [("one more point", 1)], None),
+    ("m14", "Clip: a", "Clip: b", {}, [("clip", None, "a", None, False), ("clip", None, "b", None, False)], [], None),
+    ("m15", "Idea, alpha: x", "From: someone <s@example.com>\nSent: Monday\nIdea, zeta: not mine", {}, [("idea", "alpha", "x", None, False)], [], None),
+]
+
+
+@pytest.mark.parametrize("mid,subject,body,kw,children,points,error", MANY, ids=[m[0] for m in MANY])
+def test_parse_many_table(cfg, mid, subject, body, kw, children, points, error):
+    got = tr.parse_many(subject, body, cfg=cfg, **kw)
+    assert [(c.type, c.scope, c.title, c.url, c.inherited) for c in got.children] == children, mid
+    assert [(p.text, p.child) for p in got.points] == points, mid
+    assert got.error == error, mid
+
+
+def test_parse_many_bodies_and_errors(cfg):
+    m2 = tr.parse_many("Note, beta: add to launch checklist", "first line\nsecond line\nthird line", cfg=cfg).children[0]
+    assert m2.body == "first line\nsecond line\nthird line" and m2.body_clip is True
+    m8 = tr.parse_many("Clip: deck", "some prose about the deck", cfg=cfg, has_attachment=True, attachment_name="deck.pdf").children[0]
+    assert m8.body == "some prose about the deck" and m8.error is None
+    m9 = tr.parse_many("Lesson: measure age from entry into the state", "moment: the queue review", cfg=cfg).children[0]
+    assert m9.body == "moment: the queue review"
+    m14 = tr.parse_many("Clip: a", "Clip: b", cfg=cfg)
+    assert [c.error for c in m14.children] == ["clip without content", "clip without content"] and m14.error is None
+    m15 = tr.parse_many("Idea, alpha: x", "From: someone <s@example.com>\nSent: Monday\nIdea, zeta: not mine", cfg=cfg).children[0]
+    assert m15.body == "From: someone <s@example.com>\nSent: Monday\nIdea, zeta: not mine"
+    held = tr.parse_many("hello", "nothing parseable here", cfg=cfg)
+    assert (held.children, held.error_code) == ([], "no_type")
+    assert tr.parse("Note, beta: x", "", type_aliases=ALIASES).error is None and tr.parse("Note, beta:", "", type_aliases=ALIASES).error == "empty title"
+    assert tr.parse("Notes, Startups: a list", "the text", type_aliases=ALIASES).type == "note"
+    assert tr.parse_many("Idea, alpha: x", "Note that the deck is late", cfg=cfg).points == [tr.Point("Note that the deck is late", 1)]   # a type word without its marker is prose
+
+
+def test_parse_many_caps_points_and_children(cfg):
+    body = "\n".join(f"- point {i}" for i in range(1, 61))
+    got = tr.parse_many("Idea, alpha: x", body, cfg=cfg)
+    assert len(got.children) == 1 and len(got.points) == 20
+    assert got.points[18].text == "point 19" and got.points[19].child == 1
+    assert got.points[19].text.startswith("point 20 (and 40 more lines: point 21 / point 22 / ") and got.points[19].text.endswith("point 60)")
+    got = tr.parse_many("Idea, alpha: x", "\n".join(f"- p{i}" for i in range(1, 22)), cfg=cfg)
+    assert len(got.points) == 20 and got.points[19].text == "p20 (and 1 more line: p21)"
+    urls = "\n".join(f"https://x.com/u/status/{i}" for i in range(1, 9))
+    got = tr.parse_many("Idea, alpha: x", urls, cfg=cfg)
+    assert [c.type for c in got.children] == ["idea"] + ["clip"] * 5 and all(c.scope == "alpha" and c.inherited for c in got.children[1:])
+    assert [p.text for p in got.points] == [f"https://x.com/u/status/{i}" for i in (6, 7, 8)] and {p.child for p in got.points} == {6}
+
+
+def test_parse_many_prose_after_a_body_child_and_a_bullet_grammar_child(cfg):
+    got = tr.parse_many("Idea, alpha: x", "Clip: pasted\nthe pasted text\nmore of it\n- Todo, beta: call them", cfg=cfg)
+    assert [(c.type, c.title) for c in got.children] == [("idea", "x"), ("clip", "pasted"), ("todo", "call them")]
+    assert got.children[1].body == "the pasted text\nmore of it" and got.children[1].body_clip is True and got.points == []
+    assert got.children[0].body == "" and got.children[2].body == ""
+    got = tr.parse_many("Idea, alpha: x", "Idea, beta: y\nsome prose under the second idea", cfg=cfg)
+    assert got.points == [tr.Point("some prose under the second idea", 2)]
+    got = tr.parse_many("Some page title", "https://example.com/n", cfg=cfg)   # a share sheet stays one clip, never a point plus a child
+    assert [(c.type, c.url) for c in got.children] == [("clip", "https://example.com/n")] and got.points == []
+
+
+def test_parse_many_sign_offs_never_eat_content(cfg):
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a\nThanks for the review earlier, compare\n- b", cfg=cfg).points] == ["a", "Thanks for the review earlier, compare", "b"]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a\n- pricing", cfg=cfg).points] == ["a", "pricing"]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a point\nBest idea is to compare with the deck", cfg=cfg).points] == ["a point", "Best idea is to compare with the deck"]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- point a\n\nThanks,\nAlex", cfg=cfg).points] == ["point a"]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- point a\nCheers\nAlex Smith\nCEO, Example Inc\n+1 555 123 4567\n[image: logo]", cfg=cfg).points] == ["point a"]   # a signature block under a sign-off
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- p\n\nThanks,\n-Alex", cfg=cfg).points] == ["p"]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- p\nThanks\n-ab", cfg=cfg).points] == ["p"]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a\nThanks\nfollow up with legal", cfg=cfg).points] == ["a", "Thanks follow up with legal"]   # lowercase text under a sign-off is content
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a\nThanks!\n\nAlso check pricing\nand the deck", cfg=cfg).points] == ["a", "Thanks!", "Also check pricing and the deck"]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a\n[image: chart.png]\n- b", cfg=cfg).points] == ["a", "b"]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- point a\nCheers\nAlex Smith", cfg=cfg).points] == ["point a"]
+    assert tr.parse_many("Note, beta: launch checklist", "- buy domain\n- write copy\n- ship", cfg=cfg).children[0].body == "- buy domain\n- write copy\n- ship"   # a note's bullets are its text
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a\n\n-ab", cfg=cfg).points] == ["a"]
+
+
+def test_parse_many_quotes_forwards_and_outlook(cfg):
+    fwd = "From: the call with the client, two things\n- point a\n- point b"   # the body keeps the bullets as written
+    got = tr.parse_many("Idea, alpha: x", fwd, cfg=cfg)   # the user's own "From:" line is prose, not a header
+    assert [p.text for p in got.points] == ["From: the call with the client, two things", "point a", "point b"] and got.children[0].body == fwd
+    got = tr.parse_many("Idea, alpha: x", "- mine\nBegin forwarded message:\n\nFrom: Someone <s@example.com>\nSubject: hi\n\nIdea, zeta: not mine", cfg=cfg)
+    assert [c.scope for c in got.children] == ["alpha"] and [p.text for p in got.points] == ["mine"] and "Idea, zeta: not mine" in got.children[0].body
+    got = tr.parse_many("Clip: news", "intro line\nFrom: News <n@example.com>\nDate: Monday\n\nView in browser https://trk.example.com/a", cfg=cfg)
+    assert got.children[0].url is None and "trk.example.com" in got.children[0].body   # the forwarded mail's links are text, never the clip's link
+    outlook = "RE: ok\r\n- one more\r\n\r\n________________________________\r\nFrom: Portfolio <q@example.com>\r\nSent: Monday\r\nSubject: Idea, alpha: x\r\n\r\nFiled under beta\r\nTodo, beta: their item\r\n"
+    got = tr.parse_many("Idea, alpha: x", outlook, cfg=cfg)
+    assert [c.type for c in got.children] == ["idea"] and [p.text for p in got.points] == ["RE: ok", "one more"] and "their item" not in got.children[0].body
+    unmarked = "- mine\nOn Mon, Dec 1, 2026 at 9:00 AM Portfolio <q@example.com> wrote:\n1. Filed under beta\nIdea, zeta: quoted"
+    got = tr.parse_many("Idea, alpha: x", unmarked, cfg=cfg)   # an unmarked quote ends the user's text
+    assert [c.scope for c in got.children] == ["alpha"] and [p.text for p in got.points] == ["mine"]
+    marked = "- mine\nOn Mon, Dec 1, 2026 at 9:00 AM Portfolio <q@example.com> wrote:\n> Filed under beta\n> Idea, zeta: quoted\n- after the quote"
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", marked, cfg=cfg).points] == ["mine", "after the quote"]
+
+
+def test_parse_many_subject_repeated_in_body_is_one_capture(cfg):
+    got = tr.parse_many("Idea, alpha: x", "Idea, alpha: x\n- compare with the deck", cfg=cfg)   # iOS Notes: the first line is the subject and the body's first line
+    assert [c.type for c in got.children] == ["idea"] and got.points == [tr.Point("compare with the deck", 1)]
+    assert len(tr.parse_many("Todo, beta: send deck", "Todo, beta: send deck", cfg=cfg).children) == 1
+    assert len(tr.parse_many("Note, beta: call notes", "Note, beta: call notes\nthe notes", cfg=cfg).children) == 1
+    got = tr.parse_many("Todo, beta: send thank-you cards", "Thanks\n- Ravi\n- Priya", cfg=cfg)   # a bulleted name is a bullet, never a signature
+    assert [p.text for p in got.points] == ["Thanks", "Ravi", "Priya"]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a\nRegards\nCall Ravi Tomorrow", cfg=cfg).points] == ["a", "Regards Call Ravi Tomorrow"]   # three Title Case words are a sentence, not a name
+
+
+def test_parse_many_extra_word_captures_are_held_children_not_points(cfg):
+    got = tr.parse_many("Todo, beta, gamma: call the clerk", "Idea, alpha: x", cfg=cfg)
+    assert [(c.type, c.error_code) for c in got.children] == [("todo", "extra_word"), ("idea", None)] and got.points == []
+    got = tr.parse_many("Idea, alpha: x", "Todo, beta, gamma: call the clerk", cfg=cfg)
+    assert [(c.type, c.error_code) for c in got.children] == [("idea", None), ("todo", "extra_word")]
+    assert tr.parse_many("Todo, beta, gamma: call the clerk", "", cfg=cfg).children[0].error_code == "extra_word"
+    got = tr.parse_many("Idea, alpha: x", "- a\n\nBest\nTodo, Beta: Call Bob", cfg=cfg)   # a capture under a sign-off is still a capture
+    assert [c.type for c in got.children] == ["idea", "todo"] and [p.text for p in got.points] == ["a", "Best"]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "Thanks\n- Follow Up Monday", cfg=cfg).points] == ["Thanks", "Follow Up Monday"]
+
+
+def test_parse_many_external_review_round(cfg, tmp_path):
+    on = "On second thought, check the deck\nOn Mon, Dec 1, 2026 at 9:00 AM P <q@x> wrote:\n> quoted"
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", on, cfg=cfg).points] == ["On second thought, check the deck"]   # a user line starting with "On " above a real header
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "On Monday\n> On Tue, Dec 1 wrote:\n> q", cfg=cfg).points] == ["On Monday"]
+    fwd = "---------- Forwarded message ---------\nFrom: Alice <a@example.com>\nDate: Mon\nSubject: Re: Plan\n\nSounds good!\nSent from my iPhone\n\nOn Mon Bob <b@example.com> wrote:\n> Crucial launch plan details"
+    assert "Crucial launch plan details" in tr.parse_many("Fwd: Clip: launch thread", fwd, cfg=cfg).children[0].body   # a forwarded thread is not cut at its own signature
+    assert "Full article text here" in tr.parse_many("Fwd: Clip: weekly", "---------- Forwarded message ---------\nFrom: News <n@example.com>\nSubject: Weekly\n\n--\nFull article text here", cfg=cfg).children[0].body
+    got = tr.parse_many("Clip: pasted post", "The pasted text here.\nTodo, beta: call Bob\nhttps://x.com/u/status/1", cfg=cfg)   # a link after another capture is its own child
+    assert [(c.type, c.url, c.body_clip) for c in got.children] == [("clip", None, True), ("todo", None, False), ("clip", "https://x.com/u/status/1", False)]
+    got = tr.parse_many("Clip: a", "Clip: b\nhttps://x.com/u/status/1", cfg=cfg)
+    assert [(c.title, c.url, c.error) for c in got.children] == [("a", None, "clip without content"), ("b", None, "clip without content"), ("https://x.com/u/status/1", "https://x.com/u/status/1", None)]
+    got = tr.parse_many("Clip, alpha, extra: title", "https://x.com/u/status/1", cfg=cfg)   # a held subject never swallows the link
+    assert [(c.error_code, c.url) for c in got.children] == [("extra_word", None), (None, "https://x.com/u/status/1")]
+    got = tr.parse_many("Todo, beta, gamma: call the clerk", "https://x.com/u/status/1", cfg=cfg)
+    assert [(c.type, c.error_code) for c in got.children] == [("todo", "extra_word"), ("clip", None)]
+    got = tr.parse_many("Fwd: Interesting Article", "https://example.com/article\n\n---------- Forwarded message ---------\nFrom: Alice <a@example.com>\nSubject: Article\n\nCheck this out", cfg=cfg)
+    assert [(c.type, c.title, c.url) for c in got.children] == [("clip", "Interesting Article", "https://example.com/article")] and got.children[0].body.endswith("Check this out")
+    got = tr.parse_many("", "[image: logo.png]\nIdea, alpha: x", cfg=cfg)   # a blank subject takes the first real line
+    assert [c.type for c in got.children] == ["idea"] and got.points == []
+    assert tr.parse_many("", "Sent from my iPhone\nAlex\n\nIdea, alpha: x", cfg=cfg).points == []
+    got = tr.parse_many("", "On Mon, Dec 1, 2026 at 9:00 AM Alice <a@example.com> wrote:\nIdea, zeta: quoted", cfg=cfg)
+    assert got.children == [] and got.error_code == "no_type"
+    c = tr.parse_many("Fwd: Clip:", "---------- Forwarded message ---------\nFrom: N <n@example.com>\nSubject: S\n\nRead https://trk.example.com/a", cfg=cfg).children[0]
+    assert (c.title, c.url, c.error_code) == ("", None, "empty_title")   # a tracking link is never a title
+    c = tr.parse_many("Fwd: Clip: deck", "---------- Forwarded message ---------\nFrom: N <n@example.com>\nSubject: S\n\nRead https://trk.example.com/a", cfg=cfg, has_attachment=True, attachment_name="deck.pdf").children[0]
+    assert (c.url, c.body_clip, c.error) == (None, False, None)
+    got = tr.parse_many("Todo, beta, #gtm: send the deck", "Clip: https://example.com/other\nhttps://example.com/bare", cfg=cfg)   # only a bare link inherits
+    assert [(c.scope, c.inherited) for c in got.children[1:]] == [(None, False), ("beta", True)]
+    (tmp_path / "second").mkdir()
+    _, c2 = make_vault(tmp_path / "second")
+    c2.write_text(c2.read_text() + "\n[capture]\nmax_children = 2\n")
+    got = tr.parse_many("Idea, alpha: x", "Note: I will be away\nTodo, beta: call Bob", cfg=pc.load_config(c2))   # a remark never takes a child slot
+    assert [c.type for c in got.children] == ["idea", "todo"] and got.points == [tr.Point("Note: I will be away", 1)]
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- first\n- second\nNote: third", cfg=cfg).points] == ["first", "second", "Note: third"]
+    got = tr.parse_many("Idea: build cache", "https://a.com https://b.com", cfg=cfg)   # two links on one prose line are prose, not a share sheet
+    assert [c.type for c in got.children] == ["idea"] and got.points == [tr.Point("https://a.com https://b.com", 1)]
+    import time
+    t0 = time.perf_counter(); tr.parse_many("Idea, alpha: x", "From: " + "a" * 100_000, cfg=cfg); assert time.perf_counter() - t0 < 1.0
+    t0 = time.perf_counter(); tr.parse_corrections("signed in" + "!" * 100_000 + "x", cfg); assert time.perf_counter() - t0 < 1.0
+
+
+def test_parse_many_forwards_become_child_one_text(cfg):
+    gmail = "---------- Forwarded message ---------\nFrom: A <a@example.com>\nDate: Mon\nSubject: news\nTo: me\n\nLong article text here. https://example.com/a"
+    for subject in ("Fwd: Clip: article", "Fwd: Note, beta: article", "Fwd: Lesson: measure age"):
+        c = tr.parse_many(subject, gmail, cfg=cfg).children[0]
+        assert (c.error, c.url) == (None, None) and "Long article text here" in c.body, subject
+        assert c.body_clip is (c.type in ("clip", "note")), subject
+    ios = "my comment\n\nSent from my iPhone\n\nBegin forwarded message:\n\nFrom: A <a@example.com>\nSubject: news\n\nimportant forwarded text"
+    c = tr.parse_many("Fwd: Clip: article", ios, cfg=cfg).children[0]
+    assert c.error is None and c.body.startswith("my comment") and c.body.endswith("important forwarded text") and c.body_clip
+    c = tr.parse_many("Idea, alpha: x", "mine\n-- \nAlex\n\n---------- Forwarded message ---------\nFrom: A <a@example.com>\nDate: Mon\n\nforwarded", cfg=cfg).children[0]
+    assert c.body == "mine\n\n---------- Forwarded message ---------\nFrom: A <a@example.com>\nDate: Mon\n\nforwarded"
+    got = tr.parse_many("Idea, alpha: x", "From: someone\nSent: Monday, December 1, 2026\nIdea, zeta: not mine", cfg=cfg)   # row 15 with a header block and no address
+    assert [c.scope for c in got.children] == ["alpha"] and got.children[0].body.startswith("From: someone")
+    outlook_fwd = "Worth reading.\r\n\r\n________________________________\r\nFrom: News <n@example.com>\r\nSent: Monday\r\nTo: me\r\nSubject: Weekly\r\n\r\nLong article text here."
+    c = tr.parse_many("FW: Note, beta: newsletter", outlook_fwd, cfg=cfg).children[0]   # a FW: subject makes the Outlook separator a forward
+    assert c.error is None and c.body.startswith("Worth reading.") and c.body.endswith("Long article text here.") and "________" not in c.body
+    c = tr.parse_many("FW: Clip: newsletter", outlook_fwd.split("\r\n", 2)[2], cfg=cfg).children[0]
+    assert c.error is None and c.body_clip
+
+
+def test_parse_many_subject_shapes(cfg):
+    got = tr.parse_many("", "- Idea, beta: x\n- Todo, beta: y", cfg=cfg)   # an empty subject: the first body line's bullet is not part of it
+    assert [(c.type, c.title) for c in got.children] == [("idea", "x"), ("todo", "y")] and got.points == []
+    assert tr.parse_many("", "1) Idea, gamma & co: a\n2) point", cfg=cfg).points == [tr.Point("point", 1)]
+    for subject in ("Idea: how X works", "Lesson: why startups fail"):   # legacy g21: a page title that starts with a type word, over its link, is one clip
+        got = tr.parse_many(subject, "https://example.com/n", cfg=cfg)
+        assert [(c.type, c.title, c.url) for c in got.children] == [("clip", subject, "https://example.com/n")] and got.children[0].share_candidate and got.points == [], subject
+    got = tr.parse_many("Idea Lab: a newsletter", "https://example.com/n", cfg=cfg)   # legacy g22: one capture with share_candidate, which route turns into a clip
+    assert [(c.type, c.scope, c.share_candidate) for c in got.children] == [("idea", "Lab", True)] and got.points == []
+    got = tr.parse_many("Some Page Title", "https://example.com/n\nhttps://example.com/amp/n", cfg=cfg)   # legacy: a page title over its links is one clip
+    assert [(c.type, c.title, c.url) for c in got.children] == [("clip", "Some Page Title", "https://example.com/n")] and got.points == []
+    got = tr.parse_many("Clip: thread", "https://x.com/u/status/1\nhttps://x.com/u/status/2", cfg=cfg)   # the first link is the clip's, the next a child
+    assert [(c.title, c.url, c.error) for c in got.children] == [("thread", "https://x.com/u/status/1", None), ("https://x.com/u/status/2", "https://x.com/u/status/2", None)]
+    got = tr.parse_many("Page Title", "https://example.com/n\n- my thought", cfg=cfg)   # a shared page with one remark keeps its title
+    assert [(c.type, c.title) for c in got.children] == [("clip", "Page Title")] and got.points == [tr.Point("my thought", 1)]
+    got = tr.parse_many("Idea, alpha: x", "Task, which is hard, is due\n- b", cfg=cfg)   # a type word that does not parse to a type is prose
+    assert [c.type for c in got.children] == ["idea"] and [p.text for p in got.points] == ["Task, which is hard, is due", "b"]
+    got = tr.parse_many("Idea, alpha: x", "Note: I'll be away next week\nIdea, beta: y", cfg=cfg)   # a body-line note with nothing under it is a remark
+    assert [c.type for c in got.children] == ["idea", "idea"] and got.points == [tr.Point("Note: I'll be away next week", 1)]
+    assert tr.parse("Notes", "", has_attachment=True, attachment_name="deck.pdf", type_aliases=ALIASES).type == "clip"   # legacy: a file under a one-word subject
+    assert tr.parse("Notes, Startups: a list", "", type_aliases=ALIASES).error is None   # a one-line note is its title
+
+
+def test_parse_many_urls_tags_and_paragraphs(cfg):
+    got = tr.parse_many("Idea, #gtm: x", "https://x.com/u/status/1\nhttps://x.com/u/status/2", cfg=cfg)
+    assert [(c.tags, c.inherited) for c in got.children[1:]] == [(["gtm"], True), (["gtm"], True)]
+    got = tr.parse_many("Idea, alpha: x", "https://x.com/u/status/1\nhttps://x.com/u/status/1?utm_source=a", cfg=cfg)   # the same link once
+    assert len(got.children) == 2
+    got = tr.parse_many("Clip: deck", "- https://x.com/u/status/1", cfg=cfg)   # a bulleted link under a URL-less clip is its link
+    assert [(c.title, c.url, c.error) for c in got.children] == [("deck", "https://x.com/u/status/1", None)]
+    got = tr.parse_many("Clip, alpha: deck", "intro\nhttps://x.com/u/status/1", cfg=cfg)
+    assert [(c.title, c.url, c.body) for c in got.children] == [("deck", "https://x.com/u/status/1", "https://x.com/u/status/1\nintro")] and got.points == [tr.Point("intro", 1)]   # a remark about a link is a point
+    got = tr.parse_many("Todo, beta: x", "some prose\nhttps://x.com/u/status/1\nmore prose", cfg=cfg)
+    assert [(p.text, p.child) for p in got.points] == [("some prose", 1), ("more prose", 2)] and got.children[1].body == "more prose"
+    wrapped = "a long description that\nwraps over three lines\nof plain text\n\n- compare with the deck and\n  the earlier numbers"
+    got = tr.parse_many("Idea, alpha: x", wrapped, cfg=cfg)
+    assert [p.text for p in got.points] == ["a long description that wraps over three lines of plain text", "compare with the deck and the earlier numbers"]
+    assert got.children[0].body == "a long description that\nwraps over three lines\nof plain text\n- compare with the deck and the earlier numbers"
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "\u2022 one\r\n\u2022 two\r\n", cfg=cfg).points] == ["one", "two"]
+
+
+def test_parse_many_caps_from_config(tmp_path):
+    _, c = make_vault(tmp_path)
+    c.write_text(c.read_text() + "\n[capture]\nmax_children = 2\nmax_points = 3\n")
+    cfg2 = pc.load_config(c)
+    body = "https://x.com/u/status/1\nhttps://x.com/u/status/2\n- a b\n- c d\n- e f\n- g h"
+    got = tr.parse_many("Idea, alpha: x", body, cfg=cfg2)
+    assert [c.type for c in got.children] == ["idea", "clip"]
+    assert [(p.text, p.child) for p in got.points] == [("https://x.com/u/status/2 / a b / c d / e f / g h", 2)]   # lines under an overflowed capture stay with it
+    got = tr.parse_many("Idea, alpha: x", "- a b\n- c d\n- e f\n- g h\nhttps://x.com/u/status/1\nhttps://x.com/u/status/2", cfg=cfg2)
+    assert [(p.text, p.child) for p in got.points] == [("https://x.com/u/status/2", 2), ("a b", 1), ("c d", 1), ("e f (and 1 more line: g h)", 1)]   # overflow first, exempt from the cap
+    got = tr.parse_many("Idea, beta: y", "- about y\nTodo, beta: z\nClip: w\n- about w\nmore about w", cfg=cfg2)
+    assert [(p.text, p.child) for p in got.points] == [("Clip: w / about w / more about w", 2), ("about y", 1)] and got.children[1].body == ""
+    got = tr.parse_many("Idea, alpha: x", "\n".join(f"https://x.com/u/status/{i}" for i in range(1, 30)), cfg=cfg2)   # the overflow list has its own cap
+    assert len(got.children) == 2 and len(got.points) == 3 and got.points[2].text.startswith("https://x.com/u/status/4 (and 25 more lines: https://x.com/u/status/5 / ")
+
+
+MANY_CORRECTIONS = [
+    ("mc1", "signed in", [("resume", "signed in", None, None)]),
+    ("mc1b", "Logged in!", [("resume", "signed in", None, None)]),
+    ("mc2", "drop", [("drop", "drop", None, None)]),
+    ("mc3", "drop 2", [("drop", "drop", None, 2)]),
+    ("mc4", "beta", [("scope", "beta", None, None)]),
+    ("mc5", "2 beta", [("scope", "beta", None, 2)]),
+    ("mc6", "2 todo", [("type", "todo", None, 2)]),
+    ("mc6b", "2 Idea, beta", [("type", "idea", "beta", 2)]),
+    ("mc6c", "2 Idea, beta: retitled", [("line", "Idea, beta: retitled", None, 2)]),
+    ("mc7", "Idea, alpha: one more", [("add", "Idea, alpha: one more", None, None)]),
+    ("mc8", "compare it with last year", [("point", "compare it with last year", None, None)]),
+    ("mc9", "thanks", [("none", "", None, None)]),
+    ("mc10", "signed in\n2 drop", [("resume", "signed in", None, None), ("drop", "drop", None, 2)]),
+    ("mc11", "1. compare with the deck", [("point", "compare with the deck", None, None)]),
+    ("mc12", "2 more ideas tomorrow", [("point", "2 more ideas tomorrow", None, None)]),
+    ("mc13", "beta\n> quoted\nthanks", [("scope", "beta", None, None)]),
+    ("mc14", "Idea, beta:", [("error", "empty title", None, None)]),
+    ("mc15", "", [("none", "", None, None)]),
+    ("mc16", "2. drop", [("drop", "drop", None, 2)]),
+    ("mc16b", "2) Idea, beta: retitled", [("line", "Idea, beta: retitled", None, 2)]),
+    ("mc17", "drop 0", [("error", "there is no child 0", None, None)]),
+    ("mc17b", "0 beta", [("error", "there is no child 0", None, None)]),
+    ("mc17c", "2 drop 3", [("error", "two child numbers in '2 drop 3'", None, None)]),
+    ("mc18", "2 Idea, beta:", [("error", "empty title", None, 2)]),
+    ("mc19", "dup", [("scope", "dup", None, None)]),
+    ("mc20", "Signed in, thanks", [("resume", "signed in", None, None)]),
+    ("mc20b", "I have signed in now", [("resume", "signed in", None, None)]),
+    ("mc21", "https://x.com/u/status/9", [("add", "https://x.com/u/status/9", None, None)]),
+    ("mc21b", "2 https://x.com/u/status/9", [("line", "https://x.com/u/status/9", None, 2)]),
+    ("mc22", "[[Beta]]", [("scope", "Beta", None, None)]),
+    ("mc22b", "2 [[Project - Beta|Beta]]", [("scope", "Project - Beta", None, 2)]),
+    ("mc23", "todo beta", [("type", "todo", "beta", None)]),
+    ("mc24", "- 2 beta\n- drop 2", [("scope", "beta", None, 2), ("drop", "drop", None, 2)]),
+    ("mc25", "beta\n> quoted\n2 drop", [("scope", "beta", None, None), ("drop", "drop", None, 2)]),
+    ("mc26", "beta\nBest regards\nSam Example", [("scope", "beta", None, None)]),
+    ("mc27", "Thanks! Put it in beta", [("point", "Thanks! Put it in beta", None, None)]),
+    ("mc28", "Clip: deck", [("error", "clip without content", None, None)]),
+    ("mc29", "note that the deck slipped", [("point", "note that the deck slipped", None, None)]),
+    ("mc29b", "task is done", [("point", "task is done", None, None)]),
+    ("mc29c", "Notes are in the doc", [("point", "Notes are in the doc", None, None)]),
+    ("mc29d", "Idea looks good, compare with the deck", [("point", "Idea looks good, compare with the deck", None, None)]),
+    ("mc29e", "2 note that it is late", [("point", "2 note that it is late", None, None)]),
+    ("mc29f", "Idea", [("type", "idea", None, None)]),
+    ("mc30", "drop 2, 3", [("drop", "drop", None, 2), ("drop", "drop", None, 3)]),
+    ("mc30b", "drop 2 and 3", [("drop", "drop", None, 2), ("drop", "drop", None, 3)]),
+    ("mc31", "ok signed in", [("resume", "signed in", None, None)]),
+    ("mc31b", "done, signed in", [("resume", "signed in", None, None)]),
+    ("mc32", "ok", [("none", "", None, None)]),
+    ("mc32b", "Sounds good!\n2 beta", [("scope", "beta", None, 2)]),
+    ("mc32c", "\U0001F44D", [("none", "", None, None)]),
+    ("mc33", "Thanks!\ndrop it", [("drop", "drop", None, None)]),
+    ("mc33b", "Cheers\nsigned in", [("resume", "signed in", None, None)]),
+    ("mc33c", "thanks\n\nbeta", [("scope", "beta", None, None)]),
+    ("mc33d", "Thanks.\nPut it in beta", [("point", "Put it in beta", None, None)]),
+    ("mc34", "beta\n\nThanks!\nAlex Smith\nCEO, Example Inc\n+1 555 123 4567", [("scope", "beta", None, None)]),
+    ("mc35", "beta\n\n---------- Forwarded message ---------\nFrom: A <a@example.com>\nDate: Mon\n\nIdea, zeta: not mine", [("scope", "beta", None, None)]),
+    ("mc36", "9" * 5000 + " beta", [("point", "9" * 5000 + " beta", None, None)]),
+    ("mc36b", "drop " + "9" * 5000, [("point", "drop " + "9" * 5000, None, None)]),
+    ("mc37", "thanks, beta", [("scope", "beta", None, None)]),
+    ("mc37b", "Thanks, drop", [("drop", "drop", None, None)]),
+    ("mc37c", "Thanks, Alex", [("none", "", None, None)]),
+    ("mc38", "On second thought, beta\nOn Mon, Dec 1, 2026 at 9:00 AM Portfolio <q@example.com> wrote:\n> Could not file item 7", [("point", "On second thought, beta", None, None)]),
+    ("mc39", "Thanks!\nBeta", [("scope", "Beta", None, None)]),
+    ("mc39b", "Thanks!\n\nDrop", [("drop", "drop", None, None)]),
+    ("mc39c", "Thanks!\nSigned In", [("resume", "signed in", None, None)]),
+    ("mc39d", "Thanks!\nTodo Beta", [("type", "todo", "Beta", None)]),
+    ("mc39e", "Thanks!\nAlex", [("none", "", None, None)]),
+    ("mc40", "Note that the deck slipped. We should tell Alice.", [("point", "Note that the deck slipped. We should tell Alice", None, None)]),
+    ("mc40b", "Task is done: check the email", [("point", "Task is done: check the email", None, None)]),
+    ("mc40c", "2 Note that the deck slipped. Tell Alice.", [("point", "2 Note that the deck slipped. Tell Alice", None, None)]),
+    ("mc41", "2 drop 2, 3", [("error", "two child numbers in '2 drop 2, 3'", None, None)]),
+    ("mc41b", "2 drop 2", [("drop", "drop", None, 2)]),
+    ("mc42", "2 Clip, beta: Post by someone", [("line", "Clip, beta: Post by someone", None, 2)]),
+    ("mc43", "2 old thing", [("scope", "old thing", None, 2)]),
+    ("mc43b", "done", [("scope", "done", None, None)]),
+    ("mc44", "0 more ideas tomorrow", [("point", "0 more ideas tomorrow", None, None)]),
+]
+
+
+@pytest.mark.parametrize("cid,text,expect", MANY_CORRECTIONS, ids=[c[0] for c in MANY_CORRECTIONS])
+def test_parse_corrections(cfg, cid, text, expect):
+    got = tr.parse_corrections(text, cfg)
+    assert [(c.mode, c.value, c.scope, c.child) for c in got] == expect
+    adds = [c for c in got if c.mode == "add"]
+    assert all(c.capture["type"] in ("idea", "clip") and c.capture["error"] is None for c in adds) and all(c.capture is None for c in got if c.mode != "add")
+
+
+def test_note_type_routes_to_clippings_and_logs_like_a_clip(cfg):
+    r = tr.route("Notes, beta: launch list", "the text", cfg)
+    assert (r.type, r.target_page, r.target_dir, r.needs_browser, r.body_clip) == ("note", "Project - Beta", "Clippings", False, True)
+    with pytest.raises(pc.PortfolioError, match="ingest line"):
+        tr.format_capture_line("note", "N", None, 1, "triage")
+    assert tr.format_capture_line("note", None, None, 1, "triage", held_reason="empty title").startswith("- capture | held | note |")
+    assert tr.parse_correction("drop 2", ALIASES).mode == "scope"   # the M2 reader is unchanged: a number is asked about, never a drop
+
+
 # ---------------------------------------------------------------- resolver ----
 RESOLVE = [
     ("personal", dict(kind="area", area="personal", page=None, error=None)),
@@ -627,7 +973,7 @@ def run(*args, stdin: str | None = None):
 
 
 ROUTE_KEYS = {"type", "scope", "tags", "title", "url", "body_clip", "kind", "area", "status", "held_reason", "held_code", "target_page", "target_dir", "needs_browser", "icebox", "has_attachment"}
-PARSE_KEYS = {"type", "scope", "tags", "title", "url", "body_clip", "error", "error_code", "share_candidate"}
+PARSE_KEYS = {"type", "scope", "tags", "title", "url", "body_clip", "error", "error_code", "share_candidate", "body", "inherited"}
 
 
 def ok(r):
@@ -644,7 +990,15 @@ def test_cli_parse_route_resolve_log(tmp_path):
     out = ok(run("--config", str(c), "route", "--subject", "Idea Lab: a newsletter", "--body-file", str(body)))
     assert (out["type"], out["needs_browser"]) == ("clip", True) and set(out) == ROUTE_KEYS
     assert ok(run("--config", str(c), "route", "--subject", "", "--attachment", "IMG.jpeg"))["title"] == "IMG.jpeg"
-    assert ok(run("--config", str(c), "parse", "--correction", "--body-file", "-", stdin="Idea\n> q")) == {"mode": "type", "value": "idea", "scope": None}
+    assert ok(run("--config", str(c), "parse", "--correction", "--body-file", "-", stdin="Idea\n> q")) == {"mode": "type", "value": "idea", "scope": None}   # the M2 shape stays
+    assert ok(run("--config", str(c), "parse-corrections", "--body-file", "-", stdin="Idea\n> q")) == [{"mode": "type", "value": "idea", "scope": None, "child": None, "capture": None}]
+    assert ok(run("--config", str(c), "parse-corrections", "--body-file", "-", stdin="")) == [{"mode": "none", "value": "", "scope": None, "child": None, "capture": None}]
+    assert run("--config", str(c), "parse-corrections").returncode == 2
+    body.write_text("Idea, alpha: clipper model\nhttps://x.com/u/status/1\n")
+    out = ok(run("--config", str(c), "parse-many", "--subject", "Todo, beta: send the deck", "--body-file", str(body)))
+    assert [ch["type"] for ch in out["children"]] == ["todo", "idea", "clip"] and out["children"][2]["inherited"] is True and out["points"] == [] and out["error"] is None
+    out = ok(run("--config", str(c), "parse-many", "--subject", "Clip: deck", "--attachment", "deck.pdf"))
+    assert out["children"][0]["error"] is None and out["children"][0]["title"] == "deck" and set(out) == {"children", "points", "error", "error_code"}
     out = ok(run("--config", str(c), "resolve", "dup"))
     assert out["error"].startswith("ambiguous scope") and set(out) == {"kind", "page", "area", "status", "error", "error_code"}
     r = run("--config", str(c), "log", "--kind", "idea", "--note", "T", "--target", "Project - Beta", "--item", "5", "--today", TODAY)

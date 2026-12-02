@@ -32,14 +32,21 @@ bys = ["user", "weekly", "triage", "user via weekly"]
 
 # Optional. Capture triage (project-portfolio:triage): every key below has this default when absent.
 # type_aliases adds words to the built-in ones (clip; idea; bizidea, biz idea, business idea; lesson, lesson learned;
-# todo, to do, to-do, task); a word may belong to one type only and may not be an area name or "drop". Directories are relative to the vault.
+# todo, to do, to-do, task; note, notes); a word may belong to one type only and may not be an area name or "drop". Directories are relative to the vault.
 [triage]
-type_aliases = { todo = [], idea = [], clip = [], lesson = [], bizidea = [] }
+type_aliases = { todo = [], idea = [], clip = [], lesson = [], bizidea = [], note = [] }
 tasks_dir = "Notes/Projects/Tasks"
 ideas_dir = "Notes/Projects/Ideas"
 lessons_dir = "Notes/Projects/Lessons"
 biz_ideas_dir = "Notes"
+clippings_dir = "Clippings"
 daily_template = "Templates/Daily Note Template.md"
+
+# Optional (M3.5). How one mail splits: at most max_children capture lines, at most max_points bullet points; digest is "off" or "daily".
+[capture]
+max_children = 6
+max_points = 20
+digest = "off"
 
 # Optional (M3). The weekly report: where the files go and the thresholds. Every key below has this default when absent.
 [weekly]
