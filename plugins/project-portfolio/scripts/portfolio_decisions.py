@@ -36,14 +36,16 @@ import unicodedata
 import triage
 from portfolio_core import (
     CONTROL_RX, NOTE_TYPES, Change, Config, FenceTracker, MirrorLock, NoteIndex, Page, PortfolioError, _is_invisible, ensure_daily_note,
-    ensure_projects_readable, escape_cell, escape_untrusted, find_note, find_page, insert_daily_line, norm_name, note_dirs_for, parse_link_target, read_exact, tag_mirror, verify_unchanged,
+    ensure_projects_readable, escape_cell, escape_untrusted, find_note, find_page, insert_daily_line, norm_name, note_dirs_for, parse_date, parse_link_target, read_exact,
+    tag_mirror, verify_unchanged,
     write_changes,
 )
 from portfolio_lessons import VAULT_AGENTS, plan_promotion, promotion_diffs, promotion_record, rule8
+from portfolio_structure import SUPPRESS_REVIVE, SUPPRESS_STRUCTURE
 from portfolio_transitions import PROMOTE_TARGETS, REVIVE_STATUSES, Plan, WorkingSet, plan_next_step, transition, transition_note
 from portfolio_weekly import (
     MARKER_RX, OUTCOME_MARKER_RX, OUTCOME_WORD_RX, SECTION_TITLES, SUPPRESSED_FILE, LessonInfo, Proposal, clean_link_target, dump_ledger,
-    escape_text_keeping_links, format_link, lands_where, ledger_path, lesson_from_page, load_ledger, load_recorded_proposals, load_suppressed,
+    escape_text_keeping_links, format_link, lands_where, ledger_path, lesson_from_page, load_ledger, load_recorded_proposals, read_suppressed,
     parse_now, parse_week, proposal_hash,
 )
 
@@ -314,15 +316,15 @@ def parse_decision(line: str, ctx: Context, key: str = "", ordinal: int = 0) -> 
             return unknown(f"not a scope: {scope}")
         return decision("route", "", item=int(m.group(1)), scope=corr.value)
     if verb == "candidate":
-        taken = res.take(rest, "page", ("no", "yes"))
+        taken = take_candidate_target(res, rest)
         if isinstance(taken, UnparsedLine):
             return rebind_unknown(taken, norm, key, ordinal)
-        page, tail = taken
+        target, page, tail = taken
         if tail.strip().lower() == "yes":
             return unknown("a split is done by hand with set-program; say no to suppress")
         if tail.strip().lower() != "no":
             return unknown("candidate takes only: candidate [[X]] no")
-        return decision("suppress", page)
+        return decision("suppress", page, target=target)
     if verb == "move":
         m = WIKI_RX.match(rest)
         if m:   # the note is a wikilink: its name may itself contain " to "
@@ -465,6 +467,35 @@ def resolve_move(res: Resolver, note_text: str, target_text: str) -> tuple[str, 
     if dest[1].strip():
         return res.unknown(f"text after the project name: {dest[1].strip()}")
     return taken[0], dest[0]
+
+
+def typed_name(rest: str, tail: str) -> str:
+    """The name a ``take`` consumed from ``rest``: the wikilink's target, or the words before ``tail``."""
+    m = WIKI_RX.match(rest)
+    if m:
+        return m.group(1).strip()
+    return rest[:len(rest) - len(tail.lstrip(":"))].strip().rstrip(":").strip("\"'")
+
+
+def take_candidate_target(res: Resolver, rest: str) -> tuple[str, str, str] | UnparsedLine:
+    """``(kind, name, tail)`` for ``candidate X``: a project or program page (``page``) or a parked idea's note (``idea``).
+    When both resolve, the one whose basename is the typed name wins (Obsidian resolves a link by basename), over a
+    prefix-stripped stem or an alias; when neither or both are exact, or either is ambiguous, the line is not understood and
+    names what it matched."""
+    hits = {kind: res.take(rest, kind, ("no", "yes")) for kind in ("page", "idea")}
+    for t in hits.values():
+        if isinstance(t, UnparsedLine) and t.message.startswith("ambiguous"):
+            return t
+    found = {k: t for k, t in hits.items() if not isinstance(t, UnparsedLine)}
+    if not found:
+        return hits["page"]
+    if len(found) == 2:
+        exact = {k: t for k, t in found.items() if norm_name(typed_name(rest, t[1])) == norm_name(t[0])}
+        if len(exact) != 1:
+            return res.unknown(f"ambiguous: {found['page'][0]} (page), {found['idea'][0]} (idea)")
+        found = exact
+    kind, (name, tail) = next(iter(found.items()))
+    return kind, name, tail
 
 
 def rebind_unknown(u: UnparsedLine, norm: str, key: str, ordinal: int) -> UnparsedLine:
@@ -739,6 +770,36 @@ def starts_like_decision(line: str) -> bool:
 
 
 # --------------------------------------------------------------- application ----
+def suppress_key(cfg: Config, name: str, index: NoteIndex | None = None, target: str = "page") -> tuple[str, str]:
+    """The ``suppressed.json`` key a ``candidate [[X]] no`` writes and the state it was chosen from, read when the line is
+    applied from the kind the line resolved to (``target``): ``structure:X`` for a program or an active leaf (the structure
+    candidates, fold-back and name-only lines), ``revive:X`` for a paused or icebox leaf or a parked idea (the revive
+    candidates). Anything else has no candidate list to silence: exit 2, ``not understood``. A page or note that cannot be
+    read raises its own error."""
+    if target == "idea":
+        idea = find_note(cfg, name, ("idea",), index=index)
+        if idea.get("status") == "parked":
+            return SUPPRESS_REVIVE + idea.basename, "parked idea"
+        raise PortfolioError(2, f"{idea.basename} is a {idea.get('status') or 'status-less'} idea: only a parked idea has a revive line")
+    page = find_page(cfg, name)
+    kind, status = page.get("type"), page.get("status")
+    if kind == "program":
+        return SUPPRESS_STRUCTURE + page.basename, "program"
+    if kind == "project" and status == "active":
+        return SUPPRESS_STRUCTURE + page.basename, "active"
+    if kind == "project" and status in ("paused", "icebox"):
+        return SUPPRESS_REVIVE + page.basename, status
+    raise PortfolioError(2, f"{name} is {status or 'without a status'}: no candidate list proposes it")
+
+
+def suppress_detail(key: str, until: str, state: str) -> str:
+    """What the outcome line and the daily line say: the list silenced and until when. Every proposed ``candidate … no`` is a
+    structure line, so a ``revive:`` key also names the state that chose it (the page was paused or iceboxed since, or the
+    line was typed for a revive candidate)."""
+    ns = key.split(":", 1)[0]
+    return f"{ns} suppressed until {until}" + (f" (page is {state} now)" if ns == "revive" else "")
+
+
 def plan_decision(cfg: Config, d: Decision, today: str, by: str, ledger: dict, index: NoteIndex) -> tuple[list[Change], str]:
     """The vault changes one decision makes (pages and the daily note) and the result word.
 
@@ -750,14 +811,17 @@ def plan_decision(cfg: Config, d: Decision, today: str, by: str, ledger: dict, i
         return [], RESULT_ROUTED
     if d.kind == "suppress":
         path = cfg.vault / cfg.weekly.weekly_dir / SUPPRESSED_FILE
-        before = read_exact(path) if path.is_file() else None
-        data = load_suppressed(cfg, before)
+        data, before = read_suppressed(cfg)   # exit 4 on a bad file, never "not understood"; a legacy key is written back as revive:
+        key, state = suppress_key(cfg, d.page, index, d.args.get("target", "page"))
         until = (dt.date.fromisoformat(today) + dt.timedelta(days=SUPPRESS_DAYS)).isoformat()
-        if data.get(d.page) == until:
+        if data.get(key) == until:
             raise PortfolioError(3, f"{d.page}: already suppressed until {until}")
-        data[d.page] = until
+        t = dt.date.fromisoformat(today)
+        data = {k: v for k, v in data.items() if (parse_date(v) or dt.date.min) >= t}   # an expired entry silences nothing: dropped on the rewrite
+        data[key] = until
         daily = ensure_daily_note(cfg, today)
-        line = f"- project-portfolio | {format_link(d.page)} | candidate: suppressed until {until} | {DEFAULT_REASON} | {escape_cell(by)}"
+        detail = suppress_detail(key, until, state)
+        line = f"- project-portfolio | {format_link(d.page)} | candidate: {detail} | {DEFAULT_REASON} | {escape_cell(by)}"
         return [Change(path, before, json.dumps(data, indent=1, sort_keys=True) + "\n"),
                 Change(daily.path, daily.before, insert_daily_line(daily.text, cfg.daily_notes_heading, line))], RESULT_APPLIED
     ws = WorkingSet(cfg, today)
@@ -945,6 +1009,9 @@ def materialise(cfg: Config, r: Result, today: str, by: str, ledger: dict, index
         raise   # the vault, not the line, is at fault: nothing is recorded against the decision
     if result == RESULT_APPLIED and r.kind == "note" and r.args.get("status") == "approved" and r.args.get("promote_to"):
         return changes, result, ready_apply_detail(cfg, r.page, r.args["promote_to"], index), extra
+    if result == RESULT_APPLIED and r.kind == "suppress":
+        key, state = suppress_key(cfg, r.page, index, r.args.get("target", "page"))
+        return changes, result, suppress_detail(key, (dt.date.fromisoformat(today) + dt.timedelta(days=SUPPRESS_DAYS)).isoformat(), state), extra
     return changes, result, "", extra
 
 

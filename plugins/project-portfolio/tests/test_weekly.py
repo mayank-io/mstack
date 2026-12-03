@@ -667,7 +667,7 @@ def test_proposals_every_kind_numbered_in_order(tmp_path):
     data = collect(cfg)
     kinds = [p.kind for p in data.proposals]
     assert [p.n for p in data.proposals] == list(range(1, len(kinds) + 1))
-    assert kinds.index("lesson") < kinds.index("status") < kinds.index("task") < kinds.index("tasks") and kinds[-1] == "tasks"
+    assert kinds.index("lesson") < kinds.index("status") < kinds.index("task") < kinds.index("tasks") < kinds.index("candidate") and kinds[-1] == "candidate"
     lines = {p.line for p in data.proposals}
     assert "idea [[Old idea]] park until 2027-03-06: in inbox since September 2026" in lines
     assert "idea [[New idea]] keep" in lines and "idea [[Parked passed]] keep" in lines
@@ -1374,7 +1374,7 @@ def test_json_summary_lists_stale_and_batch_tasks(tmp_path, capsys):
 def test_pack_version_2_carries_signals_and_refuses_a_version_1_pack(tmp_path, capsys):
     vault, cfg, repo = make_vault(tmp_path, mirror=False)
     data = collect(cfg)
-    assert pw.PACK_VERSION == 2 and data.pack_version == 2
+    assert pw.PACK_VERSION == 3 and data.pack_version == 3
     example = data.signals["Project - Example"]
     assert example.commits == 1 and example.repo_dirs == {} and example.milestone_moved and example.homes == 1   # a.txt is a root file
     assert example.tasks == 7 and data.signals["Program - Tooling"].type == "program" and data.store_window == {}
@@ -1382,9 +1382,10 @@ def test_pack_version_2_carries_signals_and_refuses_a_version_1_pack(tmp_path, c
     pack = tmp_path / "pack.json"
     run(cfg, "--now", NOW, "--pack-out", str(pack), capsys=capsys)
     old = json.loads(pack.read_text())
-    pack.write_text(json.dumps(dict(old, pack_version=1)))
-    rc, _, err = run(cfg, "--now", NOW, "--from-pack", str(pack), capsys=capsys)
-    assert rc == 2 and "re-collect" in err
+    for version in (1, 2):   # a pack frozen before the structure candidates is collected again, never rendered
+        pack.write_text(json.dumps(dict(old, pack_version=version)))
+        rc, _, err = run(cfg, "--now", NOW, "--from-pack", str(pack), capsys=capsys)
+        assert rc == 2 and "re-collect" in err
     for bad in (dict(old, signals={"Project - Example": {"type": "project"}}), dict(old, store_window={"not a week": {}}),
                 dict(old, repo_dirs={"x": "sorter"}), {k: v for k, v in old.items() if k != "signals"},
                 dict(old, routed_rows=[{"id": 1, "subject": "s", "pages": "Project - Example", "people": []}]),

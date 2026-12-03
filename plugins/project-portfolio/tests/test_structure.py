@@ -7,6 +7,7 @@ rows plus the hand values of the plan's per-week table (§4.2). Each test builds
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -400,7 +401,7 @@ def test_from_pack_with_a_changed_store_rebuilds_the_same_proposals_and_stores_t
     rc, out1, err = render_week(cfg, vault, tmp_path, "2026-W49", "--pack-out", str(pack), "--json")
     assert rc == 0, err
     frozen = pw.WeeklyData.from_json(pack.read_text())
-    assert frozen.pack_version == 2 and sorted(frozen.store_window) == WEEKS[:5] and frozen.signals["Project - Alpha"].commits == 5
+    assert frozen.pack_version == 3 and sorted(frozen.store_window) == WEEKS[:5] and frozen.signals["Project - Alpha"].commits == 5
     c = pc.load_config(cfg)
     store = ps.store_path(c)
     weeks, _ = ps.load_store(c)
@@ -685,3 +686,322 @@ def test_signals_only_refuses_future_old_and_unreadable_weeks(tmp_path, monkeypa
     monkeypatch.setattr(pf, "backfill_row", unreadable)
     rc, out, _ = run(cfg, "--signals-only", "--week", "2026-W48", "--json", today="2026-12-03")
     assert rc == 4 and json.loads(out)["result"] == "error" and "file error" in json.loads(out)["reason"]
+
+
+# ------------------------------------------------------------ scorer: the seven rows of §4.2 (7)
+def row(**kw) -> ps.SignalRow:
+    return ps.SignalRow.from_json({**ZERO, "type": "project", "program": "", "status": "active", "milestone": "", **kw})
+
+
+def config(tmp_path: Path) -> pc.Config:
+    return pc.load_config(build(tmp_path)[1])
+
+
+def test_score_row1_alpha_is_a_candidate_on_streams_stakeholders_captures(rendered):
+    cfg = pc.load_config(rendered["cfg"])
+    sig = ps.score(rendered["store"], cfg)["Project - Alpha"]
+    assert sig.weeks == WEEKS and sig.fired == ["streams", "stakeholders", "captures"]
+    assert sig.streams == [["milestone", "alpha-ops:docs", "alpha-ops:sorter"], ["alpha-ops:ops"]]   # W44, W46, W47, W49 and W45, W48: disjoint
+    assert (sig.homes, sig.stakeholders, sig.captures, sig.tasks, sig.state_lines) == (1, ["@Client A", "@Partner B"], {"sorter": 5}, 14, 24)
+    assert sig.milestones == ["Widget sorting M2", "Audit alpha A0", "Widget sorting M3"]
+    assert [c.page for c in ps.candidates(ps.score(rendered["store"], cfg), {}, "2026-12-06", cfg.structure.min_signals)] == ["Project - Alpha"]
+
+
+def test_score_row2_beta_has_one_signal_and_row3_gamma_none(rendered):
+    scores = ps.score(rendered["store"], pc.load_config(rendered["cfg"]))
+    beta, gamma = scores["Project - Beta"], scores["Project - Gamma"]
+    assert beta.streams == [["beta-api:src"]] and beta.fired == ["homes"]   # no milestone move, so no track
+    assert gamma.streams == [] and gamma.fired == []
+    assert "Program - Delta" not in scores and set(scores) >= {"Project - Delta One", "Project - Epsilon Solo"}   # leaves only
+
+
+def test_score_row7_single_stream_repo_with_root_files_does_not_fire(tmp_path):
+    """Zeta: one milestone track moved in W44 and W47, commits every week touching scripts, tests, Makefile and PROJECT.md."""
+    repo = tmp_path / "zeta-tool"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    window = {}
+    for i, week in enumerate(WEEKS):
+        w = pw.parse_week(week)
+        for f in ("scripts/run.py", "tests/test_run.py", "Makefile", "PROJECT.md"):
+            (repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (repo / f).write_text(f"{week}\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", week, date=(w.monday + pw.dt.timedelta(days=2)).isoformat())
+        data = pw.WeeklyData(week, w.monday.isoformat(), w.sunday.isoformat(), w.sunday.isoformat(), False)
+        data.projects = [pw.ProjectInfo("Project - Zeta", "project", "active", "work", None, f"Zeta M{i // 3 + 1}", "", "", None, [str(repo)], [], "", "",
+                                        "Notes/Projects/Project - Zeta.md", people=["@Client A"])]
+        if i in (0, 3):
+            data.moved = [pw.MoveRow("Project - Zeta", w.monday.isoformat(), "milestone", "", f"Zeta M{i // 3 + 1}", "next", "user")]
+        pw.collect_commits(w, data)
+        window[week] = ps.collect_signals(data, week)
+    assert window["2026-W44"]["Project - Zeta"].repo_dirs == {"zeta-tool": ["scripts", "tests"]}   # Makefile and PROJECT.md name no directory
+    sig = ps.score(window, config(tmp_path))["Project - Zeta"]
+    assert sig.streams == [["milestone", "zeta-tool:scripts", "zeta-tool:tests"]] and sig.fired == []
+    assert ps.candidates({"Project - Zeta": sig}, {}, "2026-12-06") == []
+
+
+def delta_window(busy: tuple[str, ...], weeks: int = 8) -> dict[str, dict[str, ps.SignalRow]]:
+    out = {}
+    for n in range(42, 42 + weeks):
+        rows = {"Program - Delta": ps.SignalRow.from_json(dict(ZERO, type="program", program="", status="", milestone=""))}
+        for leaf in ("Delta One", "Delta Two", "Delta Three"):
+            moved = leaf in busy and n % 2 == 0
+            rows[f"Project - {leaf}"] = row(program="Program - Delta", moved=moved, commits=1 if leaf in busy and n == 45 else 0)
+        out[f"2026-W{n:02d}"] = rows
+    return out
+
+
+def test_fold_back_row4_program_where_only_one_leaf_moved(tmp_path):
+    cfg = config(tmp_path)
+    got = ps.fold_back_candidates(delta_window(("Delta One",)), cfg)
+    assert [(f.program, f.active, f.idle, f.weeks[0], f.weeks[-1]) for f in got] == \
+        [("Program - Delta", "Project - Delta One", ["Project - Delta Three", "Project - Delta Two"], "2026-W42", "2026-W49")]
+    assert ps.fold_back_candidates(delta_window(("Delta One",), weeks=7), cfg) == []               # fewer than idle_weeks rows: not judged
+    assert ps.fold_back_candidates(delta_window(("Delta One", "Delta Two")), cfg) == []            # two leaves at work
+    assert ps.fold_back_candidates(delta_window(()), cfg) == []                                    # nobody at work: nothing to fold into
+    backfilled = delta_window(("Delta One",))
+    for r in backfilled["2026-W42"].values():
+        r.backfilled = True
+    assert ps.fold_back_candidates(backfilled, cfg) == []                                          # a backfilled week is not counted
+
+
+def test_name_only_row5_programs_with_fewer_than_two_children(rendered):
+    data = rendered["collected"]["2026-W49"]
+    assert ps.name_only_programs(data) == [("Program - Epsilon", ["Project - Epsilon Solo"]), ("Program - Omega", ["Project - Alpha"])]
+
+
+def test_candidates_row6_structure_suppression_until_its_date(rendered):
+    cfg = pc.load_config(rendered["cfg"])
+    scores = ps.score(rendered["store"], cfg)
+    held = {"structure:Project - Alpha": "2027-03-01"}
+    assert ps.candidates(scores, held, "2026-12-06") == [] and ps.candidates(scores, held, "2027-03-01") == []
+    assert [c.page for c in ps.candidates(scores, held, "2027-03-02")] == ["Project - Alpha"]
+    assert [c.page for c in ps.candidates(scores, {"revive:Project - Alpha": "2027-03-01", "Project - Alpha": "2027-03-01"}, "2026-12-06")] == ["Project - Alpha"]
+
+
+# ------------------------------------------------------------ candidate timing, threshold and window (3)
+def split_history(split: int) -> dict[str, dict[str, ps.SignalRow]]:
+    """A synthetic page from W38: two disjoint streams and one ``sorter:`` capture every week, @Client A throughout; @Partner B
+    joins in week ``split - 2`` (the third signal) and in week ``split`` the page is split by hand, so its row is a program's."""
+    out = {}
+    for n in range(38, split + 1):
+        if n >= split:
+            r = ps.SignalRow.from_json({**ZERO, "type": "program", "program": "", "status": "", "milestone": ""})
+        else:
+            r = row(repo_dirs={"alpha-ops": ["sorter" if n % 2 else "ops"]}, commits=1, capture_tokens={"sorter": 1},
+                    people=["@Client A"] + (["@Partner B"] if n >= split - 2 else []))
+        out[f"2026-W{n:02d}"] = {"Project - Alpha": r}
+    return out
+
+
+def test_candidate_fires_two_weeks_before_the_hand_split_and_not_three(tmp_path):
+    cfg = config(tmp_path)
+    split = 49
+    history = split_history(split)
+    first = None
+    for n in range(43, split + 1):
+        window = {w: rows for w, rows in history.items() if w <= f"2026-W{n:02d}"}
+        if ps.candidates(ps.score(window, cfg), {}, "2026-12-06") and first is None:
+            first = n
+    assert first == split - 2
+    at = lambda n: ps.candidates(ps.score({w: r for w, r in history.items() if w <= f"2026-W{n:02d}"}, cfg), {}, "2026-12-06")   # noqa: E731
+    assert [c.signals.fired for c in at(split - 2)] == [["streams", "stakeholders", "captures"]]
+    assert at(split - 3) == [] and ps.score({w: r for w, r in history.items() if w <= f"2026-W{split - 3:02d}"}, cfg)["Project - Alpha"].fired == ["streams", "captures"]
+    assert at(split) == []   # from the split the page's row is a program's: it is no longer scored as a leaf
+
+
+def test_candidate_needs_three_signals_not_two(rendered):
+    cfg = pc.load_config(rendered["cfg"])
+    store = json.loads(ps.dump_store(rendered["store"]))
+    for week in store["weeks"].values():
+        week["Project - Alpha"]["people"] = [p for p in week["Project - Alpha"]["people"] if p != "@Partner B"]   # stakeholders falls to 1
+    window = ps.weeks_from_json(store["weeks"])
+    sig = ps.score(window, cfg)["Project - Alpha"]
+    assert sig.fired == ["streams", "captures"] and ps.candidates({"Project - Alpha": sig}, {}, "2026-12-06") == []
+
+
+def test_score_needs_six_rendered_rows_and_never_counts_backfilled_ones(rendered):
+    cfg = pc.load_config(rendered["cfg"])
+    five = {w: rows for w, rows in rendered["store"].items() if w != "2026-W49"}
+    assert ps.score(five, cfg) == {}                                    # W44 to W48: a window of five weeks scores nothing
+    raw = json.loads(ps.dump_store(rendered["store"]))
+    for r in raw["weeks"]["2026-W44"].values():
+        r["backfilled"] = True
+    assert ps.score(ps.weeks_from_json(raw["weeks"]), cfg) == {}         # a backfilled week documents the past, never counts
+    raw["weeks"]["2026-W43"] = json.loads(ps.dump_store({"x": rendered["store"]["2026-W45"]}))["weeks"]["x"]
+    assert ps.score(ps.weeks_from_json(raw["weeks"]), cfg)["Project - Alpha"].weeks == ["2026-W43", *WEEKS[1:]]
+
+
+# ------------------------------------------------------------ §9 and §10 of the W49 report (2)
+def test_w49_report_lists_the_candidate_and_proposes_candidate_no(rendered):
+    report = (rendered["vault"] / "Notes/Projects/Weekly/Weekly 2026-W49.md").read_text()
+    hygiene = report.split("## 9. ", 1)[1].split("\n## ", 1)[0]
+    decisions = report.split("## 10. ", 1)[1]
+    line = next(ln for ln in hygiene.split("\n") if ln.startswith("- [[Project - Alpha]] looks like a program"))
+    n = next(int(m.group(1)) for m in re.finditer(r"^- \[ \] (\d+) · candidate \[\[Project - Alpha\]\] no$", decisions, re.M))
+    assert line == ("- [[Project - Alpha]] looks like a program (3 signals over 2026-W44 to 2026-W49): streams: 2 (milestone (Widget sorting M2 → "
+                    "Audit alpha A0 → Widget sorting M3), alpha-ops:docs, alpha-ops:sorter | alpha-ops:ops); stakeholders: [[@Client A]], "
+                    "[[@Partner B]]; captures: sorter ×5. Proposed split: {milestone (Widget sorting M2 → Audit alpha A0 → Widget sorting M3), "
+                    f"alpha-ops:docs, alpha-ops:sorter}} and {{alpha-ops:ops}}. Proposal {n} in §10 (`candidate [[Project - Alpha]] no`) silences it for 90 days.")
+    assert "Programs in name only:" in hygiene and "- [[Program - Epsilon]] has one child, [[Project - Epsilon Solo]]." in hygiene
+    assert "Fold-back candidates:" not in hygiene and "[[Project - Beta]] looks like" not in hygiene
+    for page in ("Program - Epsilon", "Program - Omega"):
+        assert re.search(rf"^- \[ \] \d+ · candidate \[\[{page}\]\] no$", decisions, re.M)
+    w48 = (rendered["vault"] / "Notes/Projects/Weekly/Weekly 2026-W48.md").read_text()
+    assert "looks like a program" not in w48 and "candidate [[Project - Alpha]] no" not in w48   # five rows: not scored yet
+
+
+def test_from_pack_rebuilds_the_candidate_proposals_and_a_suppression_rides_in_the_pack(tmp_path):
+    vault, cfg = build(tmp_path)
+    for week in WEEKS[:5]:
+        rc, _, err = render_week(cfg, vault, tmp_path, week, "--apply")
+        assert rc == 0, err
+    c = pc.load_config(cfg)
+    sup = vault / "Notes/Projects/Weekly/suppressed.json"
+    sup.write_text(json.dumps({"structure:Program - Omega": "2027-01-31", "Program - Epsilon": "2027-01-31"}))   # the legacy key is a revive: key
+    pack = tmp_path / "pack.json"
+    rc, out1, err = render_week(cfg, vault, tmp_path, "2026-W49", "--pack-out", str(pack), "--json")
+    assert rc == 0, err
+    lines = [p["line"] for p in json.loads(out1)["proposals"] if p["kind"] == "candidate"]
+    assert lines == ["candidate [[Project - Alpha]] no", "candidate [[Program - Epsilon]] no"]   # Omega silenced; the legacy key silences no structure line
+    assert pw.WeeklyData.from_json(pack.read_text()).structure_suppressed == {"structure:Program - Omega": "2027-01-31"}
+    sup.write_text(json.dumps({"structure:Project - Alpha": "2027-01-31"}))   # changed on disk after the freeze: the pack decides
+    rc, out2, err = run(cfg, "--week", "2026-W49", "--now", "2026-12-06T18:00", "--from-pack", str(pack), "--json", today="2026-12-06")
+    assert rc == 0, err
+    assert json.loads(out2)["proposals"] == json.loads(out1)["proposals"]
+    assert c.structure.min_signals == 3
+
+
+# ------------------------------------------------------------ namespaced suppression and the legacy key (2)
+def test_structure_and_revive_suppressions_are_independent(tmp_path):
+    vault, cfg = build(tmp_path)
+    c = pc.load_config(cfg)
+    gamma = vault / "Notes/Projects/Project - Gamma.md"
+    gamma.write_text(gamma.read_text().replace("status: active", "status: icebox\nrevive_when: \"2026-11-01\"", 1))
+    sup = vault / "Notes/Projects/Weekly/suppressed.json"
+    sup.parent.mkdir(parents=True, exist_ok=True)
+
+    def found(entries: dict) -> tuple[list[str], list[str]]:
+        sup.write_text(json.dumps(entries))
+        data = pw.collect(c, pw.parse_week("2026-W49"), {"held": [], "routed": []}, "2026-12-06", None)
+        cand = [p.line for p in data.proposals if p.kind == "candidate"]
+        return [x.name for x in data.revive_candidates], cand
+
+    revive, cand = found({})
+    assert revive == ["Project - Gamma"] and "candidate [[Program - Omega]] no" in cand
+    assert found({"structure:Project - Gamma": "2027-01-31", "revive:Program - Omega": "2027-01-31"}) == (revive, cand)   # each namespace silences only its own list
+    assert found({"revive:Project - Gamma": "2027-01-31"}) == ([], cand)
+    assert found({"structure:Program - Omega": "2027-01-31"}) == (revive, [x for x in cand if "Omega" not in x])
+
+
+def test_legacy_unnamespaced_entry_is_read_as_revive(tmp_path):
+    vault, cfg = build(tmp_path)
+    c = pc.load_config(cfg)
+    assert pw.load_suppressed(c, json.dumps({"Project - Cold": "2027-03-06", "structure:Project - Alpha": "2027-01-01"})) == \
+        {"revive:Project - Cold": "2027-03-06", "structure:Project - Alpha": "2027-01-01"}
+    assert pw.load_suppressed(c, json.dumps({"Project - Cold": "2027-03-06", "revive:Project - Cold": "2027-01-01"})) == \
+        {"revive:Project - Cold": "2027-03-06"}   # both forms: the later date wins
+
+
+# ------------------------------------------------------------ window: backfilled weeks, newest rows, an empty week (5)
+def test_window_skips_backfilled_weeks_so_score_and_fold_back_keep_their_rows(tmp_path):
+    cfg = config(tmp_path)
+    stored = delta_window(("Delta One",), weeks=8)                          # W42 to W49, all rendered
+    for name, r in stored["2026-W45"].items():                              # a backfilled week in the middle
+        stored["2026-W45"][name] = ps.SignalRow.from_json({**ps.asdict(r), "backfilled": True})
+    stored["2026-W41"] = delta_window(("Delta One",), weeks=8)["2026-W42"]   # one rendered week further back
+    window = ps.window_before(stored, "2026-W50", max(cfg.structure.weeks, cfg.structure.idle_weeks) - 1)
+    assert "2026-W45" not in window and sorted(window)[0] == "2026-W42" and len(window) == 7
+    window = {**ps.window_before(stored, "2026-W49", 7), "2026-W49": stored["2026-W49"]}
+    assert sorted(window) == ["2026-W41", "2026-W42", "2026-W43", "2026-W44", "2026-W46", "2026-W47", "2026-W48", "2026-W49"]
+    assert [f.program for f in ps.fold_back_candidates(window, cfg)] == ["Program - Delta"]   # eight rendered rows despite W45
+    assert ps.score(window, cfg)["Project - Delta One"].weeks == ["2026-W43", "2026-W44", "2026-W46", "2026-W47", "2026-W48", "2026-W49"]
+
+
+def test_fold_back_ignores_a_leaf_that_just_moved_into_the_program(tmp_path):
+    cfg = config(tmp_path)
+    window = delta_window(("Delta One",))
+    for w in sorted(window)[:-1]:   # Delta Three sat under another program until the newest week
+        window[w]["Project - Delta Three"] = row(program="Program - Other")
+    assert ps.fold_back_candidates(window, cfg) == []
+    window = delta_window(("Delta One",))
+    window["2026-W42"]["Project - Delta Two"] = row(program="Program - Delta", status="completed")   # a week as completed is no open-leaf row
+    assert ps.fold_back_candidates(window, cfg) == []
+
+
+def test_score_takes_type_from_the_newest_rendered_row_and_counts_only_leaf_rows(tmp_path):
+    cfg = config(tmp_path)
+    program = ps.SignalRow.from_json({**ZERO, "type": "program", "program": "", "status": "", "milestone": ""})
+    window = {f"2026-W{n:02d}": {"Project - Folded": program if n < 49 else row()} for n in range(40, 50)}
+    assert ps.score(window, cfg) == {}                        # one leaf row: a program folded into a leaf is not scored from program rows
+    window = {f"2026-W{n:02d}": {"Project - Kept": row()} for n in range(40, 50)}
+    window["2026-W50"] = {"Project - Kept": ps.SignalRow.from_json({**ps.asdict(program), "backfilled": True})}
+    assert ps.score(window, cfg)["Project - Kept"].status == "active"   # a newest week of backfilled rows decides nothing
+
+
+def test_an_empty_week_scores_nothing_from_earlier_weeks(rendered):
+    cfg = pc.load_config(rendered["cfg"])
+    data = pw.WeeklyData.from_json(rendered["collected"]["2026-W49"].to_json())
+    data.store_window = dict(rendered["store"])   # W44 to W49: six rows that would score Alpha if W49 were the newest week
+    data.week, data.monday, data.sunday = "2026-W50", "2026-12-07", "2026-12-13"
+    assert ps.score(data.store_window, cfg)["Project - Alpha"].fired
+    data.signals, data.projects = {}, []
+    found = pw.structure_findings(cfg, data)
+    assert (found.scores, found.candidates, found.fold_backs, found.name_only) == ({}, [], [], [])
+
+
+# ------------------------------------------------------------ evidence, §9 lines and the pack field (5)
+def test_weight_pause_and_homes_fire_with_their_evidence(tmp_path):
+    cfg = config(tmp_path)
+    window = {f"2026-W{n:02d}": {"Project - Heavy": row(homes=2, tasks=30 if n == 47 else 3, state_lines=12, parked=n == 48,
+                                                       milestone="Wait for the vendor (parked)" if n == 48 else "Ship")} for n in range(44, 50)}
+    sig = ps.score(window, cfg)["Project - Heavy"]
+    assert sig.fired == ["homes", "weight", "pause"] and sig.parked == ["Wait for the vendor (parked)"]
+    assert pw.signal_evidence(sig) == ["homes: 2 repos", "weight: 30 tasks, 12 state lines", "pause: Wait for the vendor (parked)"]
+    window["2026-W47"]["Project - Heavy"].tasks = 29
+    assert ps.score(window, cfg)["Project - Heavy"].fired == ["homes", "pause"]
+    window["2026-W46"]["Project - Heavy"].state_lines = 40   # state_lines alone reaches weight at >= 40
+    assert ps.score(window, cfg)["Project - Heavy"].fired == ["homes", "weight", "pause"]
+
+
+def structure_data(rendered, window: dict, suppressed: dict | None = None) -> pw.WeeklyData:
+    data = pw.WeeklyData.from_json(rendered["collected"]["2026-W49"].to_json())
+    data.store_window = {w: r for w, r in window.items() if w < "2026-W49"}
+    data.signals = window["2026-W49"]
+    data.projects = [p for p in data.projects if p.type == "project"]   # no program in name only
+    data.structure_suppressed = suppressed or {}
+    return data
+
+
+def test_fold_back_line_and_proposal_and_its_suppression(rendered):
+    cfg = pc.load_config(rendered["cfg"])
+    data = structure_data(rendered, delta_window(("Delta One",)))
+    data.proposals = pw.build_proposals(cfg, pw.parse_week("2026-W49"), data)
+    n = next(p.n for p in data.proposals if p.line == "candidate [[Program - Delta]] no")
+    lines = pw.render_structure(cfg, data)
+    assert lines[:3] == ["Structure review: no structure candidate (3 page(s) scored over 2026-W44 to 2026-W49).", "", "Fold-back candidates:"]
+    assert lines[4] == ("- [[Program - Delta]]: only [[Project - Delta One]] moved or committed over 2026-W42 to 2026-W49; [[Project - Delta Three]], "
+                        f"[[Project - Delta Two]] did neither. Fold back into one project? Proposal {n} in §10 (`candidate [[Program - Delta]] no`) silences it for 90 days.")
+    held = structure_data(rendered, delta_window(("Delta One",)), {"structure:Program - Delta": "2027-03-01"})
+    held.proposals = pw.build_proposals(cfg, pw.parse_week("2026-W49"), held)
+    assert not any("Program - Delta" in p.line for p in held.proposals) and not any("Fold-back" in ln for ln in pw.render_structure(cfg, held))
+
+
+def test_pack_needs_a_well_formed_structure_suppressed(rendered):
+    raw = json.loads(rendered["collected"]["2026-W49"].to_json())
+    for bad in ({k: v for k, v in raw.items() if k != "structure_suppressed"}, dict(raw, structure_suppressed={"Project - Alpha": "2027-01-01"}),
+                dict(raw, structure_suppressed={"structure:Project - Alpha": 5}), dict(raw, structure_suppressed=[])):
+        with pytest.raises(pc.PortfolioError) as e:
+            pw.WeeklyData.from_json(json.dumps(bad))
+        assert e.value.code == 2
+    ok = dict(raw, structure_suppressed={"structure:Project - Alpha": "2027-01-01"})
+    assert pw.WeeklyData.from_json(json.dumps(ok)).structure_suppressed == {"structure:Project - Alpha": "2027-01-01"}
+
+
+def test_paused_leaf_is_never_a_structure_candidate(rendered):
+    cfg = pc.load_config(rendered["cfg"])
+    store = json.loads(ps.dump_store(rendered["store"]))
+    store["weeks"]["2026-W49"]["Project - Alpha"]["status"] = "paused"
+    scores = ps.score(ps.weeks_from_json(store["weeks"]), cfg)
+    assert len(scores["Project - Alpha"].fired) == 3 and ps.candidates(scores, {}, "2026-12-06") == []

@@ -1,4 +1,4 @@
-"""Structure signals (M4, phase 7b): one ``SignalRow`` per project page per ISO week, kept in a rolling store.
+"""Structure signals (M4, phases 7b and 7e): one ``SignalRow`` per project page per ISO week, kept in a rolling store.
 
 ``collect_structure_inputs`` resolves what needs the vault (person and company pages, the note each routed capture was
 filed as); ``collect_signals`` then turns the week's ``WeeklyData`` into rows of raw fields (milestone moves, the top-level
@@ -6,7 +6,10 @@ directories the page's repos touched, commits, homes, people, capture tokens, ta
 are frozen in the weekly pack and appended to ``<weekly dir>/<[structure].store>`` in the same change set as the report, so
 the row lands exactly when the report does; the store keeps the newest ``[structure].keep_weeks`` weeks and a rendered row
 is never replaced. ``backfill_row`` writes one week's rows from history and git only (``backfilled: true``), which the
-scorer (7e) never counts. Stdlib only.
+scorer never counts. ``score`` reads a window of stored rows into six signals per leaf, ``candidates`` lists the active
+leaves with ``[structure].min_signals`` of them, ``fold_back_candidates`` the programs where one leaf does all the work and
+``name_only_programs`` the programs with fewer than two children; the weekly report lists each with a ``candidate [[X]] no``
+proposal and never restructures on its own. Stdlib only.
 """
 from __future__ import annotations
 
@@ -441,10 +444,16 @@ def store_note(e: PortfolioError) -> str:
     return f"{STORE_NOTE_PREFIX}{e}; nothing stored or scored this week, the file is left as it is"
 
 
+def has_rendered_row(rows: dict[str, SignalRow]) -> bool:
+    """A week a render wrote: any row not backfilled, or no row at all (a render that found no page)."""
+    return not rows or any(not r.backfilled for r in rows.values())
+
+
 def window_before(weeks: dict[str, dict[str, SignalRow]], week: str, n: int) -> dict[str, dict[str, SignalRow]]:
-    """The newest ``n`` stored weeks before ``week``, keyed by ISO week, so the scorer can see a gap as a missing key (a
-    re-render never reads its own week's earlier rows)."""
-    earlier = sorted(w for w in weeks if w < week)
+    """The newest ``n`` stored weeks before ``week`` that hold a row from a render, keyed by ISO week, so the scorer can see
+    a gap as a missing key; a backfilled week never takes a rendered week's place (a re-render never reads its own week's
+    earlier rows). The store's ``keep_weeks`` bounds how far back this reaches."""
+    earlier = sorted(w for w in weeks if w < week and has_rendered_row(weeks[w]))
     return {w: weeks[w] for w in earlier[-n:]} if n > 0 else {}
 
 
@@ -540,3 +549,164 @@ def backfill_row(cfg: Config, week: str, git_dir: Path | None = None, today: str
         with MirrorLock(git_dir):
             write()
     return rows
+
+
+# ----------------------------------------------------------------- scorer ----
+TRACK_ID = "milestone"          # a page's milestone moves in the window are one track
+SIGNAL_NAMES = ("streams", "homes", "stakeholders", "captures", "weight", "pause")
+SUPPRESS_STRUCTURE = "structure:"
+SUPPRESS_REVIVE = "revive:"
+
+
+@dataclass
+class Signals:
+    """One page's six structure signals over its scored window, with the evidence each one rests on."""
+    page: str
+    status: str                                  # the page's status in its newest scored row
+    weeks: list[str]                             # the scored weeks, oldest first
+    streams: list[list[str]]                     # clusters of stream ids (``milestone``, ``repo:dir``), each sorted, ordered by first week
+    homes: int
+    stakeholders: list[str]
+    captures: dict[str, int]                     # token -> captures summed over the window
+    tasks: int                                   # the largest task count in the window
+    state_lines: int
+    parked: list[str]                            # the parked milestones seen, oldest first
+    milestones: list[str]                        # the milestone texts the track moved to, oldest first
+    fired: list[str]                             # the SIGNAL_NAMES at threshold, in that order
+
+
+@dataclass
+class Candidate:
+    page: str
+    signals: Signals
+
+
+def scored_rows(window: dict[str, dict[str, SignalRow]], page: str, n: int, keep=lambda r: True) -> list[tuple[str, SignalRow]]:
+    """The page's newest ``n`` rows that came from a render and pass ``keep``, oldest first; backfilled rows are never scored."""
+    rows = [(w, rows[page]) for w, rows in sorted(window.items()) if page in rows and not rows[page].backfilled and keep(rows[page])]
+    return rows[-n:] if n > 0 else []
+
+
+def newest_rendered(window: dict[str, dict[str, SignalRow]]) -> dict[str, SignalRow]:
+    """The rendered rows of the newest week that has any: what each page is now (type, program, status)."""
+    weeks = [w for w in sorted(window) if has_rendered_row(window[w])]
+    return {p: r for p, r in window[weeks[-1]].items() if not r.backfilled} if weeks else {}
+
+
+def stream_clusters(rows: list[tuple[str, SignalRow]]) -> list[list[str]]:
+    """Stream ids and the weeks each was active in: the milestone track (the weeks a milestone moved) and every ``repo:dir`` a
+    commit touched (root files never reach ``repo_dirs``). Ids whose active weeks intersect are one stream; the clusters left
+    have pairwise disjoint weeks."""
+    active: dict[str, set[str]] = {}
+    for week, row in rows:
+        if row.milestone_moved:
+            active.setdefault(TRACK_ID, set()).add(week)
+        for repo, dirs in row.repo_dirs.items():
+            for d in dirs:
+                active.setdefault(f"{repo}:{d}", set()).add(week)
+    clusters: list[tuple[set[str], set[str]]] = []   # (ids, weeks)
+    for sid in sorted(active):
+        ids, weeks = {sid}, set(active[sid])
+        keep = []
+        for c_ids, c_weeks in clusters:
+            if c_weeks & weeks:
+                ids |= c_ids
+                weeks |= c_weeks
+            else:
+                keep.append((c_ids, c_weeks))
+        clusters = keep + [(ids, weeks)]
+    clusters.sort(key=lambda c: (min(c[1]), sorted(c[0])))
+    return [sorted(ids, key=lambda i: (i != TRACK_ID, i)) for ids, _ in clusters]
+
+
+def score(window: dict[str, dict[str, SignalRow]], cfg: Config) -> dict[str, Signals]:
+    """Each leaf page of the window's newest rendered week with ``[structure].weeks`` rendered rows as a leaf in ``window``
+    (``{week: {page: row}}``), scored on its newest ``weeks`` of them; a page with fewer is not scored, and neither is one
+    gone or no longer a leaf in the newest week (renamed, split into a program), nor a program folded into a leaf until it
+    has that many leaf rows. Every threshold is reached at ``>=`` its config value. Pure: the window is all it reads."""
+    s = cfg.structure
+    pages = sorted(p for p, r in newest_rendered(window).items() if r.type == "project")
+    out: dict[str, Signals] = {}
+    for page in pages:
+        rows = scored_rows(window, page, s.weeks, lambda r: r.type == "project")
+        if len(rows) < s.weeks:
+            continue
+        streams = stream_clusters(rows)
+        captures: dict[str, int] = {}
+        for _, r in rows:
+            for tok, n in r.capture_tokens.items():
+                captures[tok] = captures.get(tok, 0) + n
+        people = sorted({x for _, r in rows for x in r.people})
+        milestones = list(dict.fromkeys(r.milestone for _, r in rows if r.milestone_moved and r.milestone))
+        parked = list(dict.fromkeys(r.milestone for _, r in rows if r.parked))
+        sig = Signals(page=page, status=rows[-1][1].status, weeks=[w for w, _ in rows], streams=streams,
+                      homes=max(r.homes for _, r in rows), stakeholders=people, captures=dict(sorted(captures.items())),
+                      tasks=max(r.tasks for _, r in rows), state_lines=max(r.state_lines for _, r in rows), parked=parked,
+                      milestones=milestones, fired=[])
+        hits = {"streams": len(streams) >= s.streams, "homes": sig.homes >= s.homes, "stakeholders": len(people) >= s.stakeholders,
+                "captures": max(captures.values(), default=0) >= s.captures, "weight": sig.tasks >= s.tasks or sig.state_lines >= s.state_lines,
+                "pause": bool(parked)}
+        sig.fired = [n for n in SIGNAL_NAMES if hits[n]]
+        out[page] = sig
+    return out
+
+
+def is_suppressed_until(suppressed: dict[str, str], key: str, today: str) -> bool:
+    """A ``suppressed.json`` key (namespaced) whose date has not passed: it holds on its last day."""
+    until, t = parse_date(suppressed.get(key)), parse_date(today)
+    return until is not None and t is not None and until >= t
+
+
+def candidates(scores: dict[str, Signals], suppressed: dict[str, str], today: str, min_signals: int = 3) -> list[Candidate]:
+    """Active leaves with ``min_signals`` or more signals at threshold, by page name; a page the user answered
+    ``candidate [[X]] no`` for (``structure:X`` in ``suppressed``) stays out until its date. Never restructures."""
+    return [Candidate(page, sig) for page, sig in sorted(scores.items())
+            if sig.status == "active" and len(sig.fired) >= min_signals
+            and not is_suppressed_until(suppressed, SUPPRESS_STRUCTURE + page, today)]
+
+
+@dataclass
+class FoldBack:
+    program: str
+    active: str                                  # the one leaf that moved or committed
+    idle: list[str]                              # the leaves that did neither
+    weeks: list[str]                             # the weeks judged, oldest first
+
+
+def is_idle(row: SignalRow) -> bool:
+    return not row.moved and row.commits == 0
+
+
+def fold_back_candidates(window: dict[str, dict[str, SignalRow]], cfg: Config) -> list[FoldBack]:
+    """Programs with two or more open leaves (``type: project`` children only, nested programs not counted; status not
+    completed or archived, as the newest rendered week's rows say) where, over each leaf's newest ``[structure].idle_weeks``
+    rendered rows as an open leaf of that program, every leaf but exactly one has ``moved`` false and ``commits`` 0 every
+    week. A program whose leaves do not all have that many such rows (a leaf moved in lately) is not judged."""
+    n = cfg.structure.idle_weeks
+    newest = newest_rendered(window)
+    programs = sorted(p for p, r in newest.items() if r.type == "program")
+    out: list[FoldBack] = []
+    for prog in programs:
+        is_open_leaf = lambda r, prog=prog: r.type == "project" and r.program == prog and r.status not in ("completed", "archived")   # noqa: E731
+        leaves = sorted(p for p, r in newest.items() if is_open_leaf(r))
+        if len(leaves) < 2:
+            continue
+        rows = {leaf: scored_rows(window, leaf, n, is_open_leaf) for leaf in leaves}
+        if any(len(r) < n for r in rows.values()):
+            continue
+        busy = [leaf for leaf in leaves if not all(is_idle(r) for _, r in rows[leaf])]
+        if len(busy) == 1:
+            weeks = sorted({w for r in rows.values() for w, _ in r})
+            out.append(FoldBack(prog, busy[0], [leaf for leaf in leaves if leaf != busy[0]], weeks))
+    return out
+
+
+def name_only_programs(data: WeeklyData) -> list[tuple[str, list[str]]]:
+    """Programs with fewer than two children that are not archived (leaves or nested programs), the count lint warns on:
+    ``(program, [children])``, listed only, never restructured."""
+    programs = sorted(p.name for p in data.projects if p.type == "program")
+    children: dict[str, list[str]] = {p: [] for p in programs}
+    for p in data.projects:
+        if p.program in children and p.status != "archived":
+            children[p.program].append(p.name)
+    return [(prog, sorted(children[prog])) for prog in programs if len(children[prog]) < 2]

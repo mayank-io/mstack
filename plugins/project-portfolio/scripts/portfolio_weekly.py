@@ -31,8 +31,9 @@ from portfolio_core import (
 from portfolio_lessons import PromotionDiff, key_comment, name_refusal, promotion_diffs, rule8, rule_refusal, target_label
 from portfolio_report import Finding, collect_pages, lint_vault, plan_register, resolve_repo
 from portfolio_structure import (
-    SignalRow, check_routed_rows, collect_signals, is_routed_id, collect_structure_inputs, load_store, person_links, plan_store_change, rows_from_json, store_note,
-    weeks_from_json, window_before,
+    SUPPRESS_REVIVE, SUPPRESS_STRUCTURE, TRACK_ID, Candidate, FoldBack, SignalRow, candidates, check_routed_rows, collect_signals, is_routed_id,
+    is_suppressed_until, collect_structure_inputs, fold_back_candidates, load_store, name_only_programs, person_links, plan_store_change,
+    rows_from_json, score, store_note, weeks_from_json, window_before,
 )
 
 DUE_HOUR = 18
@@ -53,7 +54,7 @@ EXCLUDED_COMMIT_RX = re.compile(r"^(portfolio: snapshot before|M1 Stream)")
 GIT_TIMEOUT = 20
 REPO_COMMIT_SUBJECTS = 40
 IDEA_EXCERPT_LINES = 30
-PACK_VERSION = 2   # 2 (M4 7b): signals, store_window, repo_dirs and the ProjectInfo signal fields
+PACK_VERSION = 3   # 2 (M4 7b): signals, store_window, repo_dirs and the ProjectInfo signal fields; 3 (M4 7e): structure_suppressed and the candidate proposals
 PROMOTE_TARGETS = ("project", "repo-agents", "vault-agents", "memory")
 # Phase 6c sets this to the decisions grammar's recogniser so a model fragment can never carry a line the parser would read.
 GRAMMAR_HOOK: Callable[[str], bool] | None = None
@@ -258,6 +259,7 @@ class WeeklyData:
     signals: dict[str, SignalRow] = field(default_factory=dict)                     # this week's structure rows, page -> row
     store_window: dict[str, dict[str, SignalRow]] = field(default_factory=dict)     # earlier stored rows, week -> page -> row
     routed_rows: list[dict] = field(default_factory=list)                           # the queue's routed captures resolved: {id, subject, pages, people}
+    structure_suppressed: dict[str, str] = field(default_factory=dict)              # the structure: entries of suppressed.json, key -> until
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=1, ensure_ascii=False, sort_keys=True)
@@ -287,7 +289,7 @@ class WeeklyData:
             for key, klass in typed.items():
                 kw[key] = [build(klass, item) for item in kw.get(key, [])]
             kw["commits"] = {k: [build(Commit, c) for c in v] for k, v in kw.get("commits", {}).items()}
-            missing = [k for k in ("signals", "store_window", "routed_rows") if k not in raw]
+            missing = [k for k in ("signals", "store_window", "routed_rows", "structure_suppressed") if k not in raw]
             if missing:
                 raise TypeError(f"a version {PACK_VERSION} pack needs {', '.join(missing)}")
             kw["signals"] = rows_from_json(kw["signals"])
@@ -306,6 +308,8 @@ class WeeklyData:
             for name in ("repo_pages", "batch_tasks", "repo_dirs"):
                 if not all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v) for k, v in getattr(data, name).items()):
                     raise TypeError(f"{name} must map names to lists of strings")
+            if not all(isinstance(k, str) and k.startswith(SUPPRESS_STRUCTURE) and isinstance(v, str) for k, v in data.structure_suppressed.items()):
+                raise TypeError("structure_suppressed must map structure: keys to dates")
             if not isinstance(data.excerpts, dict) or not all(isinstance(x, dict) for x in data.decisions_pending):
                 raise TypeError("excerpts must be an object and decisions_pending a list of objects")
         except (TypeError, AttributeError, ValueError) as e:
@@ -759,14 +763,27 @@ def collect_tasks(cfg: Config, week: Week, git_dir: Path | None, data: WeeklyDat
         info.tasks = counts.get(info.name, 0)
 
 
-def collect_lint(cfg: Config, git_dir: Path | None, data: WeeklyData) -> None:
+def collect_lint(cfg: Config, git_dir: Path | None, data: WeeklyData) -> list[Finding]:
+    """Every lint finding, uncapped; ``settle_lint`` caps them once the structure review knows which it already covers."""
     try:
-        found: list[Finding] = lint_vault(cfg, git_dir)
+        return lint_vault(cfg, git_dir)
     except PortfolioError as e:
         data.hygiene.append(f"lint did not run: {e}")
-        return
-    data.lint_total = len(found)
-    data.lint = [f.format() for f in found[:cfg.weekly.hygiene_cap]]
+        return []
+
+
+def is_program_children_warning(f: Finding) -> bool:
+    return f.level == "WARN" and f.check == "program" and f.message.startswith("program with ")
+
+
+def settle_lint(cfg: Config, found: list[Finding], data: WeeklyData) -> None:
+    """The lint list and total the report, the headline, the daily line and ``--json`` all read: every finding except a
+    program's "program with N active child" warning that §9 already covers (a program in name only, or one a ``structure:``
+    key holds), so one line and one proposal remain and one ``no`` silences both; then capped at ``hygiene_cap``."""
+    covered = structure_lint_dupes(data)
+    kept = [f for f in found if not (is_program_children_warning(f) and f.page in covered)]
+    data.lint_total = len(kept)
+    data.lint = [f.format() for f in kept[:cfg.weekly.hygiene_cap]]
 
 
 def find_pause_start(cfg: Config, page: Page) -> str:
@@ -888,7 +905,7 @@ def collect(cfg: Config, week: Week, queue_pack: dict | None, today: str, git_di
     collect_ideas(cfg, week, data)
     collect_lessons(cfg, data)
     collect_tasks(cfg, week, git_dir, data)
-    collect_lint(cfg, git_dir, data)
+    found = collect_lint(cfg, git_dir, data)
     collect_icebox(cfg, pages, week, data)
     collect_waiting(cfg, pages, data)
     collect_decisions(cfg, week, data)
@@ -897,6 +914,7 @@ def collect(cfg: Config, week: Week, queue_pack: dict | None, today: str, git_di
     if queue_pack is None:
         data.hygiene.append("queue not read")
     collect_structure(cfg, week, data)
+    settle_lint(cfg, found, data)
     collect_excerpts(cfg, pages, data)
     data.proposals = build_proposals(cfg, week, data)
     shrink_pack(data)
@@ -948,42 +966,80 @@ def collect_decisions(cfg: Config, week: Week, data: WeeklyData) -> None:
 SUPPRESSED_FILE = "suppressed.json"
 
 
+def read_suppressed(cfg: Config) -> tuple[dict[str, str], str | None]:
+    """``suppressed.json`` read (see ``load_suppressed``) with the exact text it came from, None when absent. A file that
+    cannot be read, is not UTF-8 or not that shape is exit 4: the vault, not a decision line, is at fault."""
+    path = cfg.vault / cfg.weekly.weekly_dir / SUPPRESSED_FILE
+    try:
+        if not path.exists() and not path.is_symlink():
+            return {}, None
+        text = read_exact(path)
+    except (OSError, PortfolioError) as e:
+        raise PortfolioError(4, f"{path.name} cannot be read ({e}); fix it by hand")
+    return load_suppressed(cfg, text), text
+
+
 def load_suppressed(cfg: Config, text: str | None = None) -> dict[str, str]:
-    """``suppressed.json``: page name → the date a ``candidate [[X]] no`` holds until. Exit 4 when the file is not that shape."""
+    """``suppressed.json``: a namespaced key → the date a ``candidate [[X]] no`` holds until. ``structure:X`` silences the
+    structure candidates (an active leaf, a program), ``revive:X`` the revive candidates (an icebox or paused page, a parked
+    idea). A key with neither prefix predates the namespaces and only ever silenced a revive candidate: it is read as
+    ``revive:X``, the later date winning when both are present. Exit 4 when the file is not that shape."""
     path = cfg.vault / cfg.weekly.weekly_dir / SUPPRESSED_FILE
     if text is None:
-        if not path.is_file():
-            return {}
-        try:
-            text = read_exact(path)
-        except PortfolioError as e:
-            raise PortfolioError(4, f"{path.name} cannot be read ({e}); fix it by hand")
+        return read_suppressed(cfg)[0]
     try:
         data = json.loads(text)
     except json.JSONDecodeError as e:
         raise PortfolioError(4, f"{path.name} is not valid JSON ({e}); fix it by hand")
     if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
         raise PortfolioError(4, f"{path.name} must map page names to dates")
-    return data
-
-
-def is_suppressed(suppressed: dict[str, str], page: str, today: str) -> bool:
-    until, t = parse_date(suppressed.get(page)), parse_date(today)
-    return until is not None and t is not None and until >= t
+    out: dict[str, str] = {}
+    for key, until in data.items():
+        if not key.startswith((SUPPRESS_STRUCTURE, SUPPRESS_REVIVE)):
+            key = SUPPRESS_REVIVE + key
+        if key not in out or (parse_date(until) or dt.date.min) > (parse_date(out[key]) or dt.date.min):
+            out[key] = until
+    return out
 
 
 def drop_suppressed(cfg: Config, today: str, data: WeeklyData) -> None:
-    """d15: a revive candidate the user answered ``candidate [[X]] no`` stays out of the proposals until its date."""
+    """d15: a revive candidate the user answered ``candidate [[X]] no`` stays out of the proposals until its date; the
+    ``structure:`` entries ride in the pack, so a ``--from-pack`` render silences the same structure candidates."""
     try:
         suppressed = load_suppressed(cfg)
     except PortfolioError as e:
         data.hygiene.append(f"{SUPPRESSED_FILE}: {e}; no candidate suppressed")
         return
-    data.revive_candidates = [c for c in data.revive_candidates if not is_suppressed(suppressed, c.name, today)]
+    data.revive_candidates = [c for c in data.revive_candidates if not is_suppressed_until(suppressed, SUPPRESS_REVIVE + c.name, today)]
+    data.structure_suppressed = {k: v for k, v in sorted(suppressed.items()) if k.startswith(SUPPRESS_STRUCTURE)}
+
+
+@dataclass
+class StructureFindings:
+    """§9's structure review, a function of the pack alone: the scored pages, the candidates, the fold-back candidates and
+    the programs in name only, each list without the pages a ``structure:`` suppression silences on the report's date."""
+    scores: dict
+    candidates: list[Candidate]
+    fold_backs: list[FoldBack]
+    name_only: list[tuple[str, list[str]]]
+
+
+def structure_findings(cfg: Config, data: WeeklyData) -> StructureFindings:
+    window = dict(data.store_window)
+    window[data.week] = data.signals   # this week is the newest, even with no rows: a page gone today is never scored from last week
+    quiet = lambda page: is_suppressed_until(data.structure_suppressed, SUPPRESS_STRUCTURE + page, data.generated)   # noqa: E731
+    scores = score(window, cfg)
+    return StructureFindings(scores, candidates(scores, data.structure_suppressed, data.generated, cfg.structure.min_signals),
+                             [f for f in fold_back_candidates(window, cfg) if not quiet(f.program)],
+                             [(p, kids) for p, kids in name_only_programs(data) if not quiet(p)])
+
+
+def structure_proposal(page: str) -> str:
+    return f"candidate [[{clean_proposal_text(page)}]] no"
 
 
 # ------------------------------------------------------------- proposals ----
-OUTCOME_MARKER_RX = re.compile(r"\s·\s(?:applied \d{4}-\d{2}-\d{2}(?:\s·\sready: lesson \[\[[^\]]+\]\] apply [0-9a-f]{8}; lands as: .*)?|(?:not understood|not applied):.*|duplicate|already so)\s*$")   # a marker is a line's suffix; an applied one may carry a detail (a lesson's ready apply line)
+OUTCOME_MARKER_RX = re.compile(r"\s·\s(?:applied \d{4}-\d{2}-\d{2}(?:\s·\s(?:ready: lesson \[\[[^\]]+\]\] apply [0-9a-f]{8}; lands as: .*|(?:structure|revive) suppressed until \d{4}-\d{2}-\d{2}(?: \(page is [a-z ]+ now\))?))?|(?:not understood|not applied):.*|duplicate|already so)\s*$")   # a marker is a line's suffix; an applied one may carry a detail (a lesson's ready apply line, a suppression's list)
 OUTCOME_WORD_RX = re.compile(r"\s·\s(applied|not understood|duplicate|already so|not applied)\b")   # anywhere: a proposal line must not read like one
 UNSAFE_LINE_RX = re.compile(r"<|%%|\$\$")
 
@@ -1064,6 +1120,10 @@ def build_proposals(cfg: Config, week: Week, data: WeeklyData) -> list[Proposal]
     if data.monthly:
         for project, paths in sorted(data.batch_tasks.items()):
             lines.append(("tasks", f"tasks [[{clean_proposal_text(project)}]] drop: {len(paths)} open task(s) of an icebox or archived project"))
+    found = structure_findings(cfg, data)
+    pages = [c.page for c in found.candidates] + [f.program for f in found.fold_backs] + [p for p, _ in found.name_only]
+    for page in dict.fromkeys(pages):
+        lines.append(("candidate", structure_proposal(page)))
     out = []
     for n, (kind, line) in enumerate(lines, 1):
         line = escape_cell(line.replace("\n", " ").replace("\r", " "))
@@ -1315,8 +1375,80 @@ def render_unrouted(data: WeeklyData) -> list[str]:
     return out
 
 
-def render_hygiene(data: WeeklyData) -> list[str]:
+def stream_label(sid: str, sig) -> str:
+    if sid == TRACK_ID and sig.milestones:
+        return "milestone (" + " → ".join(escape_text(m) for m in sig.milestones) + ")"
+    return escape_text(sid)
+
+
+def signal_evidence(sig) -> list[str]:
+    """One evidence phrase per signal at threshold, in the order the scorer names them."""
+    out = []
+    for name in sig.fired:
+        if name == "streams":
+            out.append(f"streams: {len(sig.streams)} (" + " | ".join(", ".join(stream_label(i, sig) for i in c) for c in sig.streams) + ")")
+        elif name == "homes":
+            out.append(f"homes: {sig.homes} repos")
+        elif name == "stakeholders":
+            out.append("stakeholders: " + ", ".join(format_link(x) for x in sig.stakeholders))
+        elif name == "captures":
+            top = max(sig.captures.values())
+            out.append("captures: " + ", ".join(f"{escape_text(t)} ×{n}" for t, n in sig.captures.items() if n == top))
+        elif name == "weight":
+            out.append(f"weight: {sig.tasks} tasks, {sig.state_lines} state lines")
+        elif name == "pause":
+            out.append("pause: " + "; ".join(escape_text(m) for m in sig.parked))
+    return out
+
+
+def proposal_ref(data: WeeklyData, page: str) -> str:
+    line = escape_cell(structure_proposal(page))   # the form build_proposals stores
+    n = next((p.n for p in data.proposals if p.line == line), None)
+    return f" Proposal {n} in §10 (`{line}`) silences it for 90 days." if n is not None else ""
+
+
+def render_structure(cfg: Config, data: WeeklyData) -> list[str]:
+    """§9's structure review: candidates with their evidence, fold-back candidates and programs in name only. Each is a line
+    and a ``candidate [[X]] no`` proposal; a yes is the user's own ``set-program`` work. Nothing when no page was scored and no
+    program is in name only."""
+    found = structure_findings(cfg, data)
     out: list[str] = []
+    if found.candidates:
+        out += ["Structure candidates:", ""]
+        for c in found.candidates:
+            sig = c.signals
+            split = (" Proposed split: " + " and ".join("{" + ", ".join(stream_label(i, sig) for i in cl) + "}" for cl in sig.streams) + "."
+                     if len(sig.streams) >= 2 else "")
+            out.append(f"- {format_link(c.page)} looks like a program ({len(sig.fired)} signals over {sig.weeks[0]} to {sig.weeks[-1]}): "
+                       + "; ".join(signal_evidence(sig)) + "." + split + proposal_ref(data, c.page))
+        out.append("")
+    elif found.scores:
+        weeks = sorted({w for sig in found.scores.values() for w in sig.weeks})
+        out += [f"Structure review: no structure candidate ({len(found.scores)} page(s) scored over {weeks[0]} to {weeks[-1]}).", ""]
+    if found.fold_backs:
+        out += ["Fold-back candidates:", ""]
+        for f in found.fold_backs:
+            out.append(f"- {format_link(f.program)}: only {format_link(f.active)} moved or committed over {f.weeks[0]} to {f.weeks[-1]}; "
+                       + ", ".join(format_link(x) for x in f.idle) + " did neither. Fold back into one project?" + proposal_ref(data, f.program))
+        out.append("")
+    if found.name_only:
+        out += ["Programs in name only:", ""]
+        for prog, kids in found.name_only:
+            has = f"one child, {format_link(kids[0])}" if kids else "no children"
+            out.append(f"- {format_link(prog)} has {has}." + proposal_ref(data, prog))
+        out.append("")
+    return out
+
+
+def structure_lint_dupes(data: WeeklyData) -> set[str]:
+    """Programs whose lint "program with N active child(ren)" warning §9 already covers: those listed as in name only, and
+    those a ``structure:`` suppression silences, so one line and one proposal remain and one ``no`` silences both."""
+    quiet = {k[len(SUPPRESS_STRUCTURE):] for k in data.structure_suppressed if is_suppressed_until(data.structure_suppressed, k, data.generated)}
+    return {p for p, _ in name_only_programs(data)} | {p for p in quiet if any(x.name == p and x.type == "program" for x in data.projects)}
+
+
+def render_hygiene(cfg: Config, data: WeeklyData) -> list[str]:
+    out: list[str] = render_structure(cfg, data)
     if data.lint:
         out += [f"Lint: {data.lint_total} finding(s)" + (f", first {len(data.lint)}:" if data.lint_total > len(data.lint) else ":"), ""]
         out += [f"- {escape_text(l)}" for l in data.lint] + [""]
@@ -1373,7 +1505,7 @@ def render_report(cfg: Config, data: WeeklyData, model: dict | None, decisions_b
         6: render_lessons(cfg, data),
         7: wrap_slot("next_week", render_next_week(data)),
         8: render_unrouted(data),
-        9: render_hygiene(data),
+        9: render_hygiene(cfg, data),
         11: render_icebox(data),
         10: decisions_block if decisions_block is not None else render_decisions(data, marker),
     }

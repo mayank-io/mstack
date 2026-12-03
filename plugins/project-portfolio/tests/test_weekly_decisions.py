@@ -87,7 +87,7 @@ def ledger(vault: Path) -> dict:
     ("plan [[Project - Example]]: finish the parser first", "plan", "Project - Example", {"text": "finish the parser first"}),   # d12
     ("move [[Fresh task]] to [[Project - Shared]]", "move", "Fresh task", {"project": "Project - Shared"}),   # d13
     ("route 17 to alpha", "route", "", {"item": 17, "scope": "alpha"}),   # d14
-    ("candidate [[Program - Tooling]] no", "suppress", "Program - Tooling", {}),   # d15
+    ("candidate [[Program - Tooling]] no", "suppress", "Program - Tooling", {"target": "page"}),   # d15
     ("tasks [[Project - Cold]] keep", "batch", "Project - Cold", {"status": "keep", "reason": "weekly decision"}),   # d16
     ("tasks [[Project - Cold]] drop: iceboxed", "batch", "Project - Cold", {"status": "drop", "reason": "iceboxed"}),
     ("task Add the widget to the list drop: dup", "note", "Add the widget to the list", {"status": "dropped", "reason": "dup"}),   # d19a
@@ -351,10 +351,168 @@ def test_suppress_writes_suppressed_json_and_the_weekly_drops_the_candidate(tmp_
     assert any(c.name == "Project - Cold" for c in collect(cfg).revive_candidates)
     add_lines(report, "candidate [[Project - Cold]] no")
     assert json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])["applied"] == 1
-    assert json.loads((vault / "Notes/Projects/Weekly/suppressed.json").read_text()) == {"Project - Cold": "2027-03-06"}
+    assert json.loads((vault / "Notes/Projects/Weekly/suppressed.json").read_text()) == {"revive:Project - Cold": "2027-03-06"}   # icebox: its revive line
     assert not any(c.name == "Project - Cold" for c in collect(cfg).revive_candidates)   # until 2027-03-06
     assert any(c.name == "Project - Cold" for c in collect(cfg, today="2027-03-07").revive_candidates)
     assert "candidate [[Project - Cold]] no · applied" in report.read_text()
+
+
+# ------------------------------------------------------------ candidate: namespaced suppression keys (6)
+def test_candidate_no_key_follows_the_pages_state(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    sup = vault / "Notes/Projects/Weekly/suppressed.json"
+    report = render(vault, cfg, capsys)
+    sup.write_text(json.dumps({"Project - Frozen": "2027-02-01", "structure:Project - Shared": "2026-12-05"}))   # a legacy key; an expired one
+    add_lines(report, "candidate [[Project - Example]] no", "candidate [[Program - Work]] no", "candidate [[Project - Cold]] no", "candidate [[Project - Done]] no",
+              "candidate [[Parked passed]] no", "candidate [[New idea]] no")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert summary["applied"] == 4
+    assert json.loads(sup.read_text()) == {"structure:Project - Example": "2027-03-06", "structure:Program - Work": "2027-03-06",
+                                           "revive:Project - Cold": "2027-03-06", "revive:Parked passed": "2027-03-06",
+                                           "revive:Project - Frozen": "2027-02-01"}   # the legacy key rewritten as revive:, the expired one dropped
+    text = report.read_text()
+    assert "candidate [[Project - Example]] no · applied 2026-12-06 · structure suppressed until 2027-03-06\n" in text
+    assert "candidate [[Project - Cold]] no · applied 2026-12-06 · revive suppressed until 2027-03-06 (page is icebox now)\n" in text
+    assert "candidate [[Parked passed]] no · applied 2026-12-06 · revive suppressed until 2027-03-06 (page is parked idea now)\n" in text
+    assert "candidate [[Project - Done]] no · not understood: Project - Done is completed: no candidate list proposes it" in text
+    assert "candidate [[New idea]] no · not understood: New idea is a inbox idea: only a parked idea has a revive line" in text
+    d = daily(vault)
+    assert "[[Project - Example]] | candidate: structure suppressed until 2027-03-06 |" in d
+    assert "[[Project - Cold]] | candidate: revive suppressed until 2027-03-06 (page is icebox now) |" in d
+    assert not any(c.name == "Parked passed" for c in collect(cfg).revive_candidates)
+    again = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])   # the markers with a detail read as marked
+    assert again["applied"] == 0 and again["unknown"] == []
+
+
+def test_name_only_program_shows_one_line_and_every_count_agrees(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    c = pc.load_config(cfg)
+    warn = "WARN | Program - Work | program | program with 1 active child (leaves or nested programs)"
+    assert warn in [f.format() for f in pw.lint_vault(c, None)]
+    rc, out, err = run(cfg, "weekly", "--now", NOW, "--apply", "--json", capsys=capsys)
+    assert rc == 0, err
+    total = json.loads(out)["lint_total"]
+    report = (vault / "Notes/Projects/Weekly/Weekly 2026-W49.md").read_text()
+    hygiene = report.split("## 9. ", 1)[1].split("\n## ", 1)[0]
+    assert "- [[Program - Work]] has one child, [[Project - Also Shared]]." in hygiene and "program with 1 active child" not in report
+    assert f"Lint: {total} finding(s)" in hygiene and f"· hygiene {total}" in report and f"| hygiene {total}" in daily(vault)
+    assert total == len(pw.lint_vault(c, None)) - sum(1 for f in pw.lint_vault(c, None) if pw.is_program_children_warning(f))
+
+
+def test_lint_cap_never_hides_errors_behind_covered_warnings(tmp_path):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    c = pc.load_config(cfg)
+    data = collect(cfg)
+    programs = [f"Program - Solo {i}" for i in range(10)]
+    data.projects = [p for p in data.projects if p.type != "program"] + [
+        pw.ProjectInfo(name, "program", None, "work", None, "", "", "", None, [], [], "", "", f"Notes/Projects/{name}.md") for name in programs]
+    found = [pw.Finding("WARN", name, "program", "program with 0 active children (leaves or nested programs)") for name in programs]
+    found += [pw.Finding("ERROR", "Project - Old", "history", "no history row for status"), pw.Finding("ERROR", "Project - Done", "history", "no history row for status")]
+    assert c.weekly.hygiene_cap == 10
+    pw.settle_lint(c, found, data)
+    assert data.lint_total == 2 and data.lint == ["ERROR | Project - Old | history | no history row for status", "ERROR | Project - Done | history | no history row for status"]
+    assert "Lint: 2 finding(s):" in pw.render_hygiene(c, data) and pw.deterministic_headline(data).endswith("hygiene 2")
+    data.projects = [p for p in data.projects if p.name != "Program - Solo 0"]   # neither listed nor held: its warning stays
+    data.structure_suppressed = {"structure:Program - Solo 1": "2027-03-06"}
+    pw.settle_lint(c, found, data)
+    assert data.lint_total == 3 and data.lint[0].startswith("WARN | Program - Solo 0 |")
+
+
+def test_candidate_exact_basename_wins_and_a_tie_is_ambiguous(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    P, I = vault / "Notes/Projects", vault / "Notes/Projects/Ideas"
+    (P / "Project - Billing.md").write_text(project("Billing", program="Program - Work", area="work"))
+    (I / "Billing.md").write_text(note("idea", "Billing", "parked", "Project - Example", "2026-06-01", revive_when="2027-06-01"))
+    (P / "Project - Gizmo.md").write_text(project("Gizmo", program="Program - Work", area="work"))
+    (I / "Gizmo note.md").write_text(note("idea", "Gizmo note", "parked", "Project - Example", "2026-06-01", aliases="Gizmo"))
+    assert parse(cfg, "candidate [[Billing]] no").args == {"target": "idea"} and parse(cfg, "candidate [[Billing]] no").page == "Billing"
+    got = parse(cfg, "candidate Project - Billing no")
+    assert (got.page, got.args) == ("Project - Billing", {"target": "page"})
+    tie = parse(cfg, "candidate [[Gizmo]] no")
+    assert isinstance(tie, pd.UnparsedLine) and tie.message == "ambiguous: Project - Gizmo (page), Gizmo note (idea)"
+    report = render(vault, cfg, capsys)
+    add_lines(report, "candidate [[Billing]] no", "candidate [[Project - Waiting]] no")
+    assert json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])["applied"] == 2
+    sup = json.loads((vault / "Notes/Projects/Weekly/suppressed.json").read_text())
+    assert sup == {"revive:Billing": "2027-03-06", "revive:Project - Waiting": "2027-03-06"}
+    assert "candidate [[Project - Waiting]] no · applied 2026-12-06 · revive suppressed until 2027-03-06 (page is paused now)" in report.read_text()
+
+
+def test_suppress_key_raises_the_targets_own_error(tmp_path):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    c = pc.load_config(cfg)
+    with pytest.raises(pc.PortfolioError) as e:
+        pd.suppress_key(c, "Project - Nowhere", target="page")
+    assert "no page named" in str(e.value) and "idea" not in str(e.value)
+    page = vault / "Notes/Projects/Project - Example.md"
+    page.write_text("---\ntype: [unclosed\n---\n")
+    with pytest.raises(pc.PortfolioError) as e:
+        pd.suppress_key(c, "Project - Example", target="page")
+    assert "idea" not in str(e.value)
+
+
+@pytest.mark.parametrize("bad", ["bytes", "mode"])
+def test_unreadable_suppressed_json_aborts_with_4_not_a_line_outcome(tmp_path, capsys, bad):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    sup = vault / "Notes/Projects/Weekly/suppressed.json"
+    if bad == "bytes":
+        sup.write_bytes(b'{"revive:Project - Cold": "2027-01-01\xff"}')
+    else:
+        sup.write_text("{}")
+        sup.chmod(0)
+    add_lines(report, "candidate [[Project - Example]] no")
+    try:
+        rc, _, err = run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)
+        assert rc == 4 and "suppressed.json cannot be read" in err
+        assert "not understood" not in report.read_text().split("candidate [[Project - Example]] no", 1)[1].split("\n", 1)[0]
+        with pytest.raises(pc.PortfolioError) as e:
+            pw.read_suppressed(pc.load_config(cfg))
+        assert e.value.code == 4
+    finally:
+        sup.chmod(0o644)
+
+
+def test_proposal_reference_matches_an_escaped_proposal_line(tmp_path, monkeypatch):
+    # cleaning a link target removes every character escape_cell would change; with the cleaning off, a pipe reaches
+    # escape_cell and the reference must still find the stored (escaped) line
+    monkeypatch.setattr(pw, "clean_proposal_text", lambda text, link=True: text)
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    c = pc.load_config(cfg)
+    data = collect(cfg)
+    data.projects = [p for p in data.projects if p.type != "program"] + [
+        pw.ProjectInfo("Program - Pipe|Name", "program", None, "work", None, "", "", "", None, [], [], "", "", "Notes/Projects/Program - Pipe|Name.md")]
+    data.proposals = pw.build_proposals(c, W49, data)
+    p = next(p for p in data.proposals if "Pipe" in p.line)
+    assert p.line == "candidate [[Program - Pipe\\|Name]] no"   # escape_cell changed it
+    line = next(ln for ln in pw.render_structure(c, data) if "Pipe" in ln)
+    assert f"Proposal {p.n} in §10" in line
+
+
+
+
+def test_ticked_candidate_proposal_silences_its_program_and_nothing_else(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    before = collect(cfg)
+    cands = {p.line: p.n for p in before.proposals if p.kind == "candidate"}
+    assert "candidate [[Program - Work]] no" in cands
+    report = render(vault, cfg, capsys)
+    add_lines(report, tick=(cands["candidate [[Program - Work]] no"],))
+    assert json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])["applied"] == 1
+    after = collect(cfg)
+    assert sorted(p.line for p in after.proposals if p.kind == "candidate") == sorted(x for x in cands if "Program - Work" not in x)
+    assert [c.name for c in after.revive_candidates] == [c.name for c in before.revive_candidates]   # the revive list is untouched
+    assert "candidate [[Program - Work]] no" in [p.line for p in collect(cfg, today="2027-03-07").proposals]
+
+
+def test_legacy_suppression_still_holds_a_revive_candidate(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    sup = vault / "Notes/Projects/Weekly/suppressed.json"
+    sup.parent.mkdir(parents=True, exist_ok=True)
+    sup.write_text(json.dumps({"Project - Cold": "2027-03-06"}))
+    assert not any(c.name == "Project - Cold" for c in collect(cfg).revive_candidates)
+    sup.write_text(json.dumps({"structure:Project - Cold": "2027-03-06"}))   # a structure key never silences a revive line
+    assert any(c.name == "Project - Cold" for c in collect(cfg).revive_candidates)
 
 
 def test_idea_promote_sets_the_milestone_too(tmp_path, capsys):   # d9
@@ -444,7 +602,7 @@ def test_kill_between_any_two_writes_then_rerun_applies_each_decision_once(tmp_p
     assert (vault / "Notes/Projects/Tasks/Fresh task.md").read_text().count("| kept: todo |") == 1
     assert (vault / "Notes/Projects/Tasks/Cold task.md").read_text().count("| status: inbox | status: dropped |") == 1
     assert (vault / "Notes/Projects/Lessons/Measure from entry.md").read_text().count("promote_to: memory") == 1
-    assert json.loads((vault / "Notes/Projects/Weekly/suppressed.json").read_text()) == {"Program - Tooling": "2027-03-06"}
+    assert json.loads((vault / "Notes/Projects/Weekly/suppressed.json").read_text()) == {"structure:Program - Tooling": "2027-03-06"}   # a program: its structure lines
     text = report.read_text()
     assert text.count("· applied 2026-12-06") == 7 and text.count("· not understood: line shape not recognised") == 1 and text.count("· duplicate") == 1
     assert "- route 17 to alpha\n" in text
@@ -1376,7 +1534,7 @@ def add_lesson(vault: Path, name: str = "Approved lesson", rule: str = RULE, sta
     ("lesson Approved lesson apply {h}", ("promote", "Approved lesson", {"rule8": "{h}"})),   # the decoy note "Approved lesson apply" cannot win
     ("lesson [[Approved lesson]] apply {H}", ("promote", "Approved lesson", {"rule8": "{h}"})),
     ("lesson [[Approved lesson]] drop: superseded", ("note", "Approved lesson", {"status": "dropped", "reason": "superseded"})),
-    ("candidate [[Program - Tooling]] no", ("suppress", "Program - Tooling", {})),
+    ("candidate [[Program - Tooling]] no", ("suppress", "Program - Tooling", {"target": "page"})),
     ("lesson [[Approved lesson]] apply", "apply needs the 8-character code shown in the report"),
     ("lesson [[Approved lesson]] apply 7101", "apply needs the 8-character code shown in the report"),
     ("lesson [[Approved lesson]] apply {h}: now", "apply needs the 8-character code shown in the report"),
