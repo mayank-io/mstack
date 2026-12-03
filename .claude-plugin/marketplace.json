@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Mayank's stack of Claude Code plugins for development and continuous improvement workflows",
-    "version": "0.32.0",
+    "version": "0.33.0",
     "pluginRoot": "./plugins"
   },
   "plugins": [

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
@@ -18,7 +19,7 @@ from typing import TextIO
 from portfolio_core import (
     CURRENT_STATE_HEADING, NOTE_TYPES, Change, Config, DailyNote, MirrorLock, NoteIndex, Page, PortfolioError, ensure_daily_note,
     escape_cell, find_note, find_page, format_history_row, format_wikilink, format_yaml_scalar, insert_daily_line, insert_history_row,
-    newest_history_row, parse_date, parse_link_target, reject_control_chars, tag_mirror, verify_unchanged, write_changes,
+    _inside, newest_history_row, parse_date, parse_link_target, reject_control_chars, tag_mirror, verify_unchanged, write_changes,
 )
 
 PAGE_COMMANDS = ("set-status", "set-milestone", "set-program", "set-area", "archive")
@@ -395,22 +396,32 @@ def print_diffs(plan: Plan, out: TextIO) -> None:
         out.write(c.diff())
 
 
-def run_plan(cfg: Config, plan: Plan, git_dir: Path | None, apply: bool, out: TextIO | None = None) -> None:
-    """Print every diff; with ``apply`` take the lock, tag the mirror (when configured), finalise the daily lines, write."""
+def run_plan(cfg: Config, plan: Plan, git_dir: Path | None, apply: bool, out: TextIO | None = None,
+             check: Callable[[], None] | None = None) -> str | None:
+    """Print every diff; with ``apply`` take the lock, tag the mirror (when configured), finalise the daily lines, write.
+
+    ``check`` runs under the lock after the plan is verified and before git or any file is touched (a refusal it raises
+    leaves no commit, tag or write). Only the plan's vault files go to the tag: a file outside the vault has no restore point
+    there. Returns the tag, or None (dry run, or no mirror).
+    """
     stream: TextIO = out if out is not None else sys.stdout
     if not apply:
         print_diffs(plan, stream)
         print(f"dry-run: {len(plan.changes)} file(s) would change; the daily line gains ' | tag <name>' when a mirror is configured; re-run with --apply", file=sys.stderr)
-        return
+        return None
     if git_dir is None:
+        if check is not None:
+            check()
         print_diffs(plan, stream)
         write_changes(plan.changes)
         print("applied; no mirror tag (vault.git_dir is empty)", file=sys.stderr)
-        return
+        return None
     daily = find_daily_change(plan)   # before the lock: a malformed plan must leave no commit or tag behind
     with MirrorLock(git_dir):
         verify_unchanged(plan.changes)   # before git is touched, so a stale plan leaves no orphan commit or tag
-        tag = tag_mirror(cfg, plan.command, [c.path for c in plan.changes])
+        if check is not None:
+            check()
+        tag = tag_mirror(cfg, plan.command, [c.path for c in plan.changes if _inside(c.path, cfg.vault)])
         print(f"restore point: tag {tag} on the mirror", file=sys.stderr)
         text = plan.daily.text   # the daily lines name the restore point, so they are re-inserted into the base after tagging
         for ln in plan.daily_lines:
@@ -419,3 +430,4 @@ def run_plan(cfg: Config, plan: Plan, git_dir: Path | None, apply: bool, out: Te
         print_diffs(plan, stream)
         write_changes(plan.changes)
     print("applied", file=sys.stderr)
+    return tag

@@ -16,8 +16,11 @@ every file atomically, then releases the lock.
 Subcommands: set-status, set-milestone, set-program, set-area, archive, lint
 (checks every page; writes nothing; exit 1 on any ERROR), register (writes the
 generated register page; no tag, since a generated page needs no restore point)
-and weekly (renders the week's report from the vault, the repos and an optional
-queue pack; --apply writes it, the daily line, the register and the ledger).
+weekly (renders the week's report from the vault, the repos and an optional
+queue pack; --apply writes it, the daily line, the register and the ledger),
+decisions, and promote-lesson (prints where an approved lesson would land;
+--apply appends it under the managed heading of its target and sets the
+lesson promoted; only the vault's files get the mirror tag).
 The transitions themselves live in ``portfolio_transitions.py`` so other commands
 (the weekly decisions) can run them in-process.
 
@@ -53,6 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))   # sibling modules, al
 from portfolio_core import DEFAULT_CONFIG, PortfolioError, load_config, validate_git_dir, write_changes  # noqa: E402
 from portfolio_report import lint_vault, parse_date, plan_register  # noqa: E402
 from portfolio_decisions import run_decisions  # noqa: E402
+from portfolio_lessons import run_promote_lesson  # noqa: E402
 from portfolio_transitions import Plan, run_plan, transition, transition_note  # noqa: E402
 from portfolio_weekly import run_weekly  # noqa: E402
 
@@ -120,6 +124,11 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--mark", action="store_true", help="record route outcomes from --keys instead of scanning")
     sp.add_argument("--keys", help="JSON file for --mark: [{key, result}]")
     sp.add_argument("--json", action="store_true", help="print the decision report as JSON (the only stdout)")
+    sp = sub.add_parser("promote-lesson", help="print where an approved lesson lands (diff); --apply appends it to its target", parents=[common])
+    sp.add_argument("page", help="lesson note basename or alias")
+    sp.add_argument("--target", default=None, help="project | repo-agents | vault-agents | memory; refused when it differs from the lesson's promote_to")
+    sp.add_argument("--by", default="user", help="one of vocab.bys or session:<name>")
+    sp.add_argument("--json", action="store_true", help="print the targets, result and reason as JSON (the only stdout)")
     args = ap.parse_args(argv)
     for key, default in (("config", DEFAULT_CONFIG), ("apply", False), ("today", None)):
         if not hasattr(args, key):
@@ -134,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
             return run_weekly(cfg, args, today, git_dir, sys.stdout)
         if args.command == "decisions":
             return run_decisions(cfg, args, today, git_dir, sys.stdout)
+        if args.command == "promote-lesson":
+            return run_promote_lesson(cfg, args, today, git_dir, sys.stdout)
         if args.command == "set-note-status":
             plan = transition_note(cfg, args.page, args.status, args.reason, args.by, today, revive_when=args.revive_when, project=args.project,
                                    promote_to=args.promote_to, promoted_to=args.promoted_to, keep=args.keep)

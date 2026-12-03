@@ -185,7 +185,7 @@ GRAMMAR = [
     ("g47", "Todo, #gtm beta: x", "", {}, dict(type="todo", scope="beta", tags=["gtm"], title="x", error=None)),
     ("g48", "Clip: x", "body text", {"has_attachment": True, "attachment_name": "a.pdf"}, dict(type="clip", body_clip=False, error=None)),
     ("g49", "Idea: zero\u200bwidth", "", {}, dict(type="idea", title="zerowidth", error=None)),
-    # iteration 2: a colon needs no space; a comma head without a title is grammar; whitespace is normalised; wikilinks are scopes
+    # a colon needs no space; a comma head without a title is grammar; whitespace is normalised; wikilinks are scopes
     ("g50", "Todo:x", "", {}, dict(type="todo", scope=None, title="x", error=None)),
     ("g51", "Idea,alpha:x", "", {}, dict(type="idea", scope="alpha", title="x", error=None)),
     ("g52", "Idea, alpha", "", {}, dict(type="idea", scope="alpha", error="empty title", error_code="empty_title")),
@@ -198,7 +198,7 @@ GRAMMAR = [
     ("g59", "Todo, beta: meet at 5:30pm", "", {}, dict(type="todo", scope="beta", title="meet at 5:30pm", error=None)),
     ("g60", "Idea, alpha, extra: x", "", {}, dict(type=None, error_code="extra_word")),
     ("g61", "Lesson: x", "", {}, dict(type="lesson", title="x", error=None, error_code=None)),
-    # iteration 3: colons and dots inside any URL never separate; common abbreviations do not end the head
+    # colons and dots inside any URL never separate; common abbreviations do not end the head
     ("g62", "Clip https://example.com:8443/x", "", {}, dict(type="clip", scope=None, title="https://example.com:8443/x", url="https://example.com:8443/x", error=None)),
     ("g63", "Todo read https://x.y/wiki/Talk:Foo", "", {}, dict(type="todo", scope=None, title="read https://x.y/wiki/Talk:Foo", error=None)),
     ("g64", "Todo, beta: read https://x.y:8080/a", "", {}, dict(type="todo", scope="beta", title="read https://x.y:8080/a", url="https://x.y:8080/a", error=None)),

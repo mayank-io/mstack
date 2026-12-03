@@ -54,12 +54,12 @@ def test_removes_the_orphan_keeps_the_pinned(tmp_path):
 def test_prunes_across_marketplaces_and_plugins(tmp_path):
     root = build(tmp_path, {
         "mstack": {"notes": ["a", "b"], "fetch": ["a", "b"]},
-        "mk": {"kuber": ["c", "d"]},
-    }, pinned=[("mstack", "notes", "b"), ("mstack", "fetch", "b"), ("mk", "kuber", "d")])
+        "othermarket": {"widgets": ["c", "d"]},
+    }, pinned=[("mstack", "notes", "b"), ("mstack", "fetch", "b"), ("othermarket", "widgets", "d")])
     assert p.main(["--root", str(root)]) == 0
     assert shas(root, "mstack", "notes") == ["b"]
     assert shas(root, "mstack", "fetch") == ["b"]
-    assert shas(root, "mk", "kuber") == ["d"]
+    assert shas(root, "othermarket", "widgets") == ["d"]
 
 
 def test_three_stale_generations_all_go(tmp_path):

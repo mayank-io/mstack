@@ -381,6 +381,28 @@ def test_s7_lessons(tmp_path):
     assert any(p.line == "lesson [[Measure from entry]] promote to repo-agents" for p in data.proposals)
 
 
+def test_s7b_lessons_carry_rule_moment_promote_to_and_promoted_to(tmp_path):
+    # M4 7c1: the four fields promotion reads ride in LessonInfo, so a --from-pack render sees what the live one saw
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    (vault / "Notes/Projects/Lessons/With moment.md").write_text(note("lesson", "With moment", "promoted", "Project - Example", "2026-11-30",
+                                                                      rule="a rule", moment="the review", promote_to="project",
+                                                                      promoted_to="[[Project - Example]]"))
+    data = collect(cfg)
+    by = {l.name: l for l in data.lessons}
+    assert (by["With moment"].rule, by["With moment"].moment, by["With moment"].promote_to, by["With moment"].promoted_to) == \
+        ("a rule", "the review", "project", "Project - Example")
+    assert by["Measure from entry"].moment == ""
+    again = pw.WeeklyData.from_json(data.to_json())
+    assert {l.name: l.moment for l in again.lessons} == {l.name: l.moment for l in data.lessons}
+    raw = json.loads(data.to_json())   # a version 2 pack written before 7c1 has no moment: it still loads, as empty
+    for item in raw["lessons"]:
+        del item["moment"]
+    assert all(l.moment == "" for l in pw.WeeklyData.from_json(json.dumps(raw)).lessons)
+    raw["lessons"][0]["moment"] = 7
+    with pytest.raises(pc.PortfolioError):
+        pw.WeeklyData.from_json(json.dumps(raw))
+
+
 def test_s8_task_ages_from_mirror_created_and_mtime(tmp_path):
     vault, cfg, _ = make_vault(tmp_path)
     data = collect(cfg)
@@ -1317,9 +1339,9 @@ def test_from_pack_rejects_wrong_types_duplicate_numbers_and_foreign_batch_paths
         (dict(good, proposals=[dict(good["proposals"][0], line="idea [[x · applied y]] keep")]), "safe line"),
         (dict(good, proposals=[dict(good["proposals"][0], line="idea [[X]] park <!-- hides the rest of section 10")]), "safe line"),
         (dict(good, queue={"held": [], "sender_holds": True}), "integer"),
-        (dict(good, batch_tasks={"Project - Kuber": ["Notes/Projects/Project - Example.md"]}), "not under"),
-        (dict(good, batch_tasks={"Project - Kuber": ["../../outside.md"]}), "not under"),
-        (dict(good, batch_tasks={"Project - Kuber": ["Notes/Projects/Tasks/Missing.md"]}), "not a readable task"),
+        (dict(good, batch_tasks={"Project - Placeholder": ["Notes/Projects/Project - Example.md"]}), "not under"),
+        (dict(good, batch_tasks={"Project - Placeholder": ["../../outside.md"]}), "not under"),
+        (dict(good, batch_tasks={"Project - Placeholder": ["Notes/Projects/Tasks/Missing.md"]}), "not a readable task"),
     ]
     for bad, msg in cases:
         pack.write_text(json.dumps(bad))

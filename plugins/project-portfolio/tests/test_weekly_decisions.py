@@ -608,7 +608,7 @@ def test_route_is_not_marked_by_apply_and_survives_a_rerun(tmp_path, capsys):
     assert first["routes"] == second["routes"] and "route 17 to alpha\n" in report.read_text() and ledger(vault)["keys"] == {}
 
 
-# ------------------------------------------------------------ review iteration 1 (6c)
+# ------------------------------------------------------------ decision edge cases
 def test_keys_survive_marking_and_inserted_lines(tmp_path, capsys):
     vault, cfg, _ = make_vault(tmp_path, mirror=False)
     report = render(vault, cfg, capsys)
@@ -1024,7 +1024,7 @@ def test_crlf_report_keeps_its_line_endings(tmp_path, capsys):
     assert summary["applied"] == 2 and "\n" not in raw.replace("\r\n", "") and raw.count("· applied 2026-12-06\r\n") == 2
 
 
-# ------------------------------------------------------------ review iteration 2 (6c)
+# ------------------------------------------------------------ more decision edge cases
 def test_text_after_a_marker_does_not_reapply_the_line(tmp_path, capsys):
     vault, cfg, _ = make_vault(tmp_path, mirror=False)
     report = render(vault, cfg, capsys)

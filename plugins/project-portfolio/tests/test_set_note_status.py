@@ -290,7 +290,7 @@ def test_transition_revive_when_kwarg_matches_the_cli(tmp_path):
     assert json.dumps([c_.path.name for c_ in plan.changes])   # a plan is serialisable by name
 
 
-# ------------------------------------------------------ review iteration 1 additions
+# ------------------------------------------------------ further status cases
 @pytest.mark.parametrize("body,message", [
     ("# no frontmatter\n", "cannot be read"),
     ("---\ntype: task\nstatus: todo\nstatus: done\nproject: \"[[Project - Example]]\"\n---\n", "status"),

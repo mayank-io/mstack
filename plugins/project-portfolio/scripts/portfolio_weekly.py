@@ -183,7 +183,8 @@ class LessonInfo:
     promoted_to: str
     created: str | None
     project: str
-    path: str
+    path: str                     # vault-relative
+    moment: str = ""              # M4 7c1; defaulted so a version 2 pack written before 7c1 still loads
 
 
 @dataclass
@@ -602,12 +603,18 @@ def collect_ideas(cfg: Config, week: Week, data: WeeklyData) -> None:
                 data.revive_candidates.append(IceboxEntry(page.basename, "parked idea", info.created or "", revive, True))
 
 
+def lesson_from_page(cfg: Config, page: Page, hygiene: list[str]) -> LessonInfo:
+    """A lesson note as the report and ``promote-lesson`` read it; a malformed key is a hygiene line and reads as empty."""
+    h = hygiene
+    return LessonInfo(page.basename, safe_get(page, "status", h) or "inbox", safe_get(page, "rule", h) or "",
+                      safe_get(page, "promote_to", h) or "", parse_link_target(safe_get(page, "promoted_to", h)),
+                      safe_get(page, "created", h), parse_link_target(safe_get(page, "project", h)), str(page.path.relative_to(cfg.vault)),
+                      safe_get(page, "moment", h) or "")
+
+
 def collect_lessons(cfg: Config, data: WeeklyData) -> None:
     for page in iter_notes(cfg, cfg.triage.lessons_dir, "lesson", data):
-        h = data.hygiene
-        data.lessons.append(LessonInfo(page.basename, safe_get(page, "status", h) or "inbox", safe_get(page, "rule", h) or "",
-                                       safe_get(page, "promote_to", h) or "", parse_link_target(safe_get(page, "promoted_to", h)),
-                                       safe_get(page, "created", h), parse_link_target(safe_get(page, "project", h)), str(page.path.relative_to(cfg.vault))))
+        data.lessons.append(lesson_from_page(cfg, page, data.hygiene))
 
 
 def task_commit_dates(cfg: Config, git_dir: Path | None, data: WeeklyData) -> dict[str, dt.date]:
