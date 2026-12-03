@@ -2401,3 +2401,267 @@ def test_mirror_lock_stays_5(tmp_path):
         with pc.MirrorLock(gd):
             pass
     assert e.value.code == 5
+
+
+# M4 7a: the [lessons], [ideas] and [structure] sections, and the vault-only restore tag
+def test_lessons_cfg_defaults_and_good_values(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    c = load(cfg)
+    assert (c.lessons.memory_dir, c.lessons.undo_dir, c.lessons.public_repos, c.lessons.vault_max) == ("", "", [], 40)
+    assert c.lessons.page_heading == "## Lessons" and c.lessons.vault_heading == "### Lessons from the portfolio"
+    mem, undo = tmp_path / "mem", tmp_path / "undo"
+    mem.mkdir(); undo.mkdir()
+    cfg.write_text(cfg.read_text() + f'\n[lessons]\nmemory_dir = "{mem}"\nundo_dir = "{undo}"\npublic_repos = ["{tmp_path / "pub"}"]\nvault_max = 5\n')
+    c = load(cfg)
+    assert (c.lessons.memory_dir, c.lessons.undo_dir, c.lessons.public_repos, c.lessons.vault_max) == (str(mem), str(undo), [str(tmp_path / "pub")], 5)
+
+
+def test_lessons_cfg_refuses_bad_values(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    base = cfg.read_text()
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    for snippet, msg in [('[lessons]\nmemory_dir = "rel/dir"\nundo_dir = "/u"\n', "absolute path"),
+                         (f'[lessons]\nmemory_dir = "{tmp_path / "link"}"\nundo_dir = "/u"\n', "symlink"),
+                         ('[lessons]\nvault_max = 0\n', "positive integer"), ('[lessons]\npublic_repos = ["rel"]\n', "absolute paths"),
+                         ('[lessons]\npage_heading = "Lessons"\n', "heading"), ('[lessons]\nvault_heading = "## Lessons"\n', "heading"),
+                         ('[lessons]\nbogus = 1\n', "unknown keys")]:
+        cfg.write_text(base + "\n" + snippet)
+        with pytest.raises(pc.PortfolioError) as e:
+            load(cfg)
+        assert e.value.code == 2 and msg in str(e.value), snippet
+
+
+def test_lessons_cfg_undo_dir_is_required_with_memory_dir(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    (tmp_path / "mem").mkdir()
+    cfg.write_text(cfg.read_text() + f'\n[lessons]\nmemory_dir = "{tmp_path / "mem"}"\n')
+    with pytest.raises(pc.PortfolioError) as e:
+        load(cfg)
+    assert e.value.code == 2 and "undo_dir is required" in str(e.value)
+
+
+def test_ideas_cfg_defaults_and_good_values(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    assert (load(cfg).ideas.why_per_week, load(cfg).ideas.fragment_chars) == (3, 1200)
+    cfg.write_text(cfg.read_text() + "\n[ideas]\nwhy_per_week = 1\n")
+    assert load(cfg).ideas.why_per_week == 1 and load(cfg).ideas.excerpt_chars == 600
+
+
+def test_ideas_cfg_refuses_bad_values(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    base = cfg.read_text()
+    for snippet in ("[ideas]\nwhy_per_week = 0\n", "[ideas]\nbody_chars = -3\n", "[ideas]\nfragment_chars = true\n", "[ideas]\nnope = 1\n"):
+        cfg.write_text(base + "\n" + snippet)
+        with pytest.raises(pc.PortfolioError) as e:
+            load(cfg)
+        assert e.value.code == 2, snippet
+
+
+def test_structure_cfg_defaults_and_good_values(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    s = load(cfg).structure
+    assert (s.store, s.weeks, s.keep_weeks, s.min_signals, s.idle_weeks) == (".structure-signals.json", 6, 12, 3, 8)
+    cfg.write_text(cfg.read_text() + '\n[structure]\nstore = "signals/store.json"\nweeks = 4\n')
+    assert (load(cfg).structure.store, load(cfg).structure.weeks) == ("signals/store.json", 4)
+
+
+def test_structure_cfg_refuses_bad_values(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    base = cfg.read_text()
+    for snippet, msg in [('[structure]\nstore = "/abs/store.json"\n', "relative path"), ('[structure]\nstore = "../x.json"\n', "relative path"),
+                         ("[structure]\nmin_signals = 0\n", "positive integer"), ("[structure]\ncaptures = -1\n", "positive integer"),
+                         ("[structure]\nweeks = 13\n", "keep_weeks"), ("[structure]\nextra = 1\n", "unknown keys")]:
+        cfg.write_text(base + "\n" + snippet)
+        with pytest.raises(pc.PortfolioError) as e:
+            load(cfg)
+        assert e.value.code == 2 and msg in str(e.value), snippet
+
+
+def test_tag_mirror_vault_paths_only_an_outside_path_is_skipped(tmp_path):
+    vault, cfg = make_vault(tmp_path, git=True)
+    c = load(cfg)
+    page = vault / "Notes/Projects/Project - Example.md"
+    page.write_text(PAGE + "edit\n")
+    outside = tmp_path / "repo" / "AGENTS.md"
+    outside.parent.mkdir()
+    outside.write_text("# repo rules\n")
+    tag = pc.tag_mirror(c, "promote-lesson", [page, outside])   # a repo AGENTS.md beside a vault page: the page is snapshotted, the repo file skipped
+    assert tag.startswith("pre-promote-lesson-")
+    log = subprocess.run(["git", f"--git-dir={c.git_dir}", f"--work-tree={vault}", "show", "--stat", "--format=", "HEAD"], capture_output=True, text=True).stdout
+    assert "Project - Example.md" in log and "AGENTS.md" not in log
+    assert pc.tag_mirror(c, "promote-lesson", [outside]).startswith("pre-promote-lesson-")   # only outside paths: a tag of HEAD, no commit, no error
+
+
+def test_tag_mirror_vault_paths_with_no_paths_tags_head_only(tmp_path):
+    vault, cfg = make_vault(tmp_path, git=True)
+    c = load(cfg)
+    head = subprocess.run(["git", f"--git-dir={c.git_dir}", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    tag = pc.tag_mirror(c, "idea-why", [])
+    tagged = subprocess.run(["git", f"--git-dir={c.git_dir}", "rev-parse", f"{tag}^{{commit}}"], capture_output=True, text=True).stdout.strip()
+    assert tag.startswith("pre-idea-why-") and tagged == head
+
+
+def test_lessons_cfg_more_refusals_and_accepted_shapes(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    base = cfg.read_text()
+    real = tmp_path / "real"
+    (real / "sub").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(real)
+    ok_mem = real / "not-yet"          # a memory_dir that does not exist yet is accepted
+    for snippet, msg in [(f'[lessons]\nmemory_dir = "{real}"\nundo_dir = "rel"\n', "absolute path"),
+                         (f'[lessons]\nmemory_dir = "{real}"\nundo_dir = "{tmp_path / "link" / "u"}"\n', "symlink"),
+                         (f'[lessons]\nmemory_dir = "{tmp_path / "link" / "sub"}"\nundo_dir = "{real / "u"}"\n', str(real / "sub")),
+                         (f'[lessons]\nmemory_dir = "{real}/a/../b"\nundo_dir = "{real / "u"}"\n', "'..'"),
+                         (f'[lessons]\nmemory_dir = "{real}"\nundo_dir = "{real}"\n', "same or nested"),
+                         (f'[lessons]\nmemory_dir = "{real}"\nundo_dir = "{real / "sub"}"\n', "same or nested"),
+                         (f'[lessons]\nmemory_dir = "{real / "m"}"\nundo_dir = "{vault.resolve() / "undo"}"\n', "inside the vault"),
+                         ('[lessons]\npublic_repos = "/x"\n', "list of absolute paths"),
+                         ('[lessons]\nvault_before = "Section"\n', "heading"), ('[lessons]\nrepo_heading = "### Lessons"\n', "heading")]:
+        cfg.write_text(base + "\n" + snippet)
+        with pytest.raises(pc.PortfolioError) as e:
+            load(cfg)
+        assert e.value.code == 2 and msg in str(e.value), snippet
+    cfg.write_text(base + f'\n[lessons]\nmemory_dir = "{ok_mem}"\nundo_dir = "{real / "undo"}"\nvault_before = ""\npublic_repos = ["{tmp_path / "link"}"]\n')
+    c = load(cfg)
+    assert c.lessons.memory_dir == str(ok_mem) and c.lessons.vault_before == "" and c.lessons.public_repos == [str(real)]   # resolved
+    cfg.write_text(base + '\n[lessons]\nmemory_dir = "~/pp-mem-test"\nundo_dir = "~/pp-undo-test"\n')
+    home = tmp_path.resolve() / "home"
+    home.mkdir()
+    import os as _os
+    old = _os.environ.get("HOME")
+    _os.environ["HOME"] = str(home)
+    try:
+        assert load(cfg).lessons.memory_dir == str(home / "pp-mem-test")
+    finally:
+        _os.environ["HOME"] = old or ""
+
+
+def test_ideas_cfg_refusal_names_the_key(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    cfg.write_text(cfg.read_text() + "\n[ideas]\nexcerpt_chars = 0\n")
+    with pytest.raises(pc.PortfolioError) as e:
+        load(cfg)
+    assert "ideas.excerpt_chars must be a positive integer" in str(e.value)
+
+
+def test_structure_cfg_store_names_and_normalisation(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    base = cfg.read_text()
+    for store in ("", ".", "./", "signals.txt", ".decisions-ledger.json", "sub/suppressed.json"):
+        cfg.write_text(base + f'\n[structure]\nstore = "{store}"\n')
+        with pytest.raises(pc.PortfolioError) as e:
+            load(cfg)
+        assert e.value.code == 2 and "structure.store" in str(e.value), store
+    cfg.write_text(base + '\n[structure]\nstore = "a/./b.json"\n')
+    assert load(cfg).structure.store == "a/b.json"
+
+
+def test_tag_mirror_vault_paths_by_real_path_whatever_the_spelling(tmp_path):
+    vault, cfg = make_vault(tmp_path, git=True)
+    alias = tmp_path / "vault-alias"
+    alias.symlink_to(vault)
+    c = load(cfg)
+    page = alias / "Notes/Projects/Project - Example.md"   # the page by a symlinked spelling of the vault
+    page.write_text(PAGE + "edit\n")
+    out_target = tmp_path / "elsewhere.md"
+    out_target.write_text("x\n")
+    (vault / "escape.md").symlink_to(out_target)            # a symlink in the vault that points out of it
+    pc.tag_mirror(c, "promote-lesson", [page, vault / "escape.md"])
+    log = subprocess.run(["git", f"--git-dir={c.git_dir}", f"--work-tree={vault}", "show", "--stat", "--format=", "HEAD"], capture_output=True, text=True).stdout
+    assert "Project - Example.md" in log and "escape.md" not in log
+
+
+def test_lessons_cfg_inside_the_vault_ignores_case_and_covers_memory_dir(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    base = cfg.read_text()
+    real = vault.resolve()
+    upper = real.parent / real.name.upper()   # the same folder on a case-insensitive disk
+    for mem, undo in [(real / "mem", tmp_path.resolve() / "u"), (upper / "mem", tmp_path.resolve() / "u"), (tmp_path.resolve() / "m", upper / "Undo")]:
+        cfg.write_text(base + f'\n[lessons]\nmemory_dir = "{mem}"\nundo_dir = "{undo}"\n')
+        with pytest.raises(pc.PortfolioError) as e:
+            load(cfg)
+        assert "inside the vault" in str(e.value), (mem, undo)
+
+
+def test_structure_cfg_reserved_names_ignore_case(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    for store in ("Suppressed.json", ".Decisions-Ledger.json", "x.JSON.txt"):
+        cfg.write_text(cfg.read_text().split("\n[structure]")[0] + f'\n[structure]\nstore = "{store}"\n')
+        with pytest.raises(pc.PortfolioError):
+            load(cfg)
+    cfg.write_text(cfg.read_text().split("\n[structure]")[0] + '\n[structure]\nstore = "Signals.JSON"\n')
+    assert load(cfg).structure.store == "Signals.JSON"
+
+
+
+def test_lessons_cfg_paths_case_nesting_files_loops_and_nul(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    base = cfg.read_text()
+    real = tmp_path.resolve() / "Mem"
+    real.mkdir()
+    (tmp_path / "afile").write_text("x")
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    for snippet, msg in [(f'[lessons]\nmemory_dir = "{real}"\nundo_dir = "{tmp_path.resolve() / "mem" / "undo"}"\n', "same or nested"),   # case only
+                         (f'[lessons]\nmemory_dir = "{tmp_path.resolve() / "afile"}"\nundo_dir = "{tmp_path.resolve() / "u"}"\n', "not a directory"),
+                         (f'[lessons]\nmemory_dir = "{tmp_path.resolve() / "loop" / "x"}"\nundo_dir = "{tmp_path.resolve() / "u"}"\n', "symlink"),
+                         ('[lessons]\nmemory_dir = "/a\\u0000b"\nundo_dir = "/u"\n', "NUL"),
+                         ('[lessons]\npage_heading = "## #tag"\n', "heading"), ('[lessons]\npage_heading = "## a\\u0007b"\n', "heading"),
+                         ('[lessons]\nvault_max = true\n', "positive integer"), ("lessons = 3\n", "must be a table")]:
+        cfg.write_text(snippet + base if snippet.startswith("lessons =") else base + "\n" + snippet)
+        with pytest.raises(pc.PortfolioError) as e:
+            load(cfg)
+        assert e.value.code == 2 and msg in str(e.value), (snippet, str(e.value))
+    cfg.write_text(base + '\n[lessons]\npage_heading = "## C# lessons"\n')
+    assert load(cfg).lessons.page_heading == "## C# lessons"
+
+
+def test_is_public_repo_matches_any_spelling(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    repo = tmp_path.resolve() / "PubRepo"
+    repo.mkdir()
+    (tmp_path / "alias").symlink_to(repo)
+    cfg.write_text(cfg.read_text() + f'\n[lessons]\npublic_repos = ["{repo}"]\n')
+    c = load(cfg)
+    assert pc.is_public_repo(c, repo) and pc.is_public_repo(c, tmp_path / "alias") and pc.is_public_repo(c, tmp_path.resolve() / "pubrepo")
+    assert not pc.is_public_repo(c, tmp_path.resolve() / "PubRepo2") and not pc.is_public_repo(c, repo / "sub")
+
+
+def test_structure_cfg_store_may_not_escape_or_alias_through_a_symlink(tmp_path):
+    vault, cfg = make_vault(tmp_path)
+    base = cfg.read_text()
+    wdir = vault / "Notes/Projects/Weekly"
+    wdir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "outside").mkdir()
+    (wdir / "out").symlink_to(tmp_path / "outside")
+    (wdir / ".decisions-ledger.json").write_text("{}")
+    (wdir / "alias.json").symlink_to(wdir / ".decisions-ledger.json")
+    for store in ("out/signals.json", "alias.json"):
+        cfg.write_text(base + f'\n[structure]\nstore = "{store}"\n')
+        with pytest.raises(pc.PortfolioError) as e:
+            load(cfg)
+        assert e.value.code == 2 and "structure.store" in str(e.value), store
+    cfg.write_text(base + '\n[structure]\nstore = ".json"\n')
+    with pytest.raises(pc.PortfolioError):
+        load(cfg)
+
+
+def test_m4_config_defaults_file_round_trips_through_the_loaders():
+    import tomllib
+    d = tomllib.loads((Path(__file__).resolve().parents[1] / "config-defaults/config.toml").read_text())
+    assert pc.load_lessons_section(d["lessons"]) == pc.load_lessons_section({})
+    assert pc.load_ideas_section(d["ideas"]) == pc.load_ideas_section({})
+    assert pc.load_structure_section(d["structure"]) == pc.load_structure_section({})
+
+
+def test_tag_mirror_vault_paths_skips_directories_and_names_an_in_vault_link_by_itself(tmp_path):
+    vault, cfg = make_vault(tmp_path, git=True)
+    c = load(cfg)
+    (vault / "Docs").mkdir(exist_ok=True)
+    (vault / "Docs/Shared.md").write_text("shared\n")
+    (vault / "Link.md").symlink_to(vault / "Docs/Shared.md")
+    (vault / "stray.md").write_text("untracked and unrelated\n")
+    pc.tag_mirror(c, "promote-lesson", [vault, vault / "Link.md"])
+    show = subprocess.run(["git", f"--git-dir={c.git_dir}", f"--work-tree={vault}", "show", "--stat", "--format=", "HEAD"], capture_output=True, text=True).stdout
+    assert "Link.md" in show and "stray.md" not in show   # the vault directory itself never snapshots everything

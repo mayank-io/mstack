@@ -578,6 +578,8 @@ def test_mark_writes_markers_and_ledger_for_routes(tmp_path, capsys):
     keyfile.write_text(json.dumps([{"key": keys[0], "result": "201"}, {"key": keys[1], "result": "409"}]))
     rc, out, err = run(cfg, "decisions", "--now", LATER, "--mark", "--keys", str(keyfile), "--apply", "--json", capsys=capsys)
     assert rc == 0, err
+    marked = json.loads(out)
+    assert marked["applied"] == 1 and marked["not_understood"] == 0 and marked["not_applied_count"] == 1   # a refused route is understood
     text = report.read_text()
     assert "route 17 to alpha · applied 2026-12-06" in text and "route 18 to alpha · not applied: 409" in text
     led = ledger(vault)
@@ -1266,3 +1268,81 @@ def test_bad_replies_journal_in_the_ledger_is_exit_4(tmp_path, capsys):
     add_lines(report, "idea [[New idea]] keep")
     rc, _, err = run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)
     assert rc == 4 and "replies must be an object of objects" in err
+
+
+def test_not_applied_code_10_lands_on_the_line_and_the_run_goes_on(tmp_path, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path)
+    c = pc.load_config(cfg)
+
+    def refuse(*a, **k):
+        raise pc.PortfolioError(10, "project has no repos")
+    monkeypatch.setattr(pd, "plan_decision", refuse)
+    d = pd.Decision("note", "Some lesson", {}, "lesson [[Some lesson]] apply 71015efb", "k1", pd.Source("file", "Weekly", None, None, 0), 0)
+    changes, result, detail = pd.materialise(c, d, TODAY, "user", {"keys": {}}, pc.NoteIndex.build(c, pc.note_dirs_for(c, pc.NOTE_TYPES)))
+    assert (changes, result, detail) == ([], pd.RESULT_NOT_APPLIED, "project has no repos")
+    monkeypatch.setattr(pd, "plan_decision", lambda *a, **k: (_ for _ in ()).throw(pc.PortfolioError(4, "vault")))
+    with pytest.raises(pc.PortfolioError):   # the vault's fault is still raised, never recorded against the line
+        pd.materialise(c, d, TODAY, "user", {"keys": {}}, pc.NoteIndex.build(c, pc.note_dirs_for(c, pc.NOTE_TYPES)))
+
+
+def test_not_applied_marks_the_line_records_it_and_the_next_line_still_applies(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "plan [[Project - Example]]: refused step", "idea [[New idea]] park until 2027-03-01: quiet")
+    real = pd.plan_decision
+
+    def refuse_plan(c, d, *a, **k):
+        if d.kind == "plan":
+            raise pc.PortfolioError(10, "the target refused it")
+        return real(c, d, *a, **k)
+    monkeypatch.setattr(pd, "plan_decision", refuse_plan)
+    rc, out, err = run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)
+    assert rc == 0, err
+    summary = json.loads(out)
+    assert summary["applied"] == 1 and summary["not_applied_count"] == 1 and summary["not_applied"][0]["result"] == "not applied"
+    assert "- weekly | decisions | 1 applied, 0 not understood, 1 not applied | [[Weekly 2026-W49]]" in daily(vault)
+    text = report.read_text()
+    assert "plan [[Project - Example]]: refused step · not applied: the target refused it" in text
+    assert "idea [[New idea]] park until 2027-03-01: quiet · applied 2026-12-06" in text
+    assert sorted(v["result"] for v in ledger(vault)["keys"].values()) == ["applied", "not applied"]
+    assert "refused step" not in (vault / "Notes/Projects/Project - Example.md").read_text()
+    again = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert again["applied"] == 0 and again["not_understood"] == 0   # the refused line is final for this week, never retried
+    assert report.read_text().count("not applied: the target refused it") == 1
+
+
+def test_a_run_whose_only_line_is_not_applied_exits_0(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "plan [[Project - Example]]: refused step")
+
+    def refuse(*a, **k):
+        raise pc.PortfolioError(10, "the target refused it")
+    monkeypatch.setattr(pd, "plan_decision", refuse)
+    rc, out, err = run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)
+    assert rc == 0 and "0 applied, 0 not understood, 1 not applied" in err, (rc, err)
+    assert "- weekly | decisions | 0 applied, 0 not understood, 1 not applied | [[Weekly 2026-W49]]" in daily(vault)
+
+
+
+def test_not_applied_dry_run_writes_nothing_and_the_daily_line_grows_in_place(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "idea [[New idea]] park until 2027-03-01: quiet")
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 0
+    assert "- weekly | decisions | 1 applied, 0 not understood | [[Weekly 2026-W49]]" in daily(vault)
+    add_lines(report, "plan [[Project - Example]]: refused step")
+    real = pd.plan_decision
+
+    def refuse_plan(c, d, *a, **k):
+        if d.kind == "plan":
+            raise pc.PortfolioError(10, "refused")
+        return real(c, d, *a, **k)
+    monkeypatch.setattr(pd, "plan_decision", refuse_plan)
+    before = report.read_text()
+    dry = json.loads(run(cfg, "decisions", "--now", "2026-12-06T21:00", "--json", capsys=capsys)[1])
+    assert dry["not_applied_count"] == 1 and report.read_text() == before   # without --apply nothing is written
+    assert run(cfg, "decisions", "--now", "2026-12-06T21:00", "--apply", capsys=capsys)[0] == 0
+    d = daily(vault)
+    assert "- weekly | decisions | 1 applied, 0 not understood, 1 not applied | [[Weekly 2026-W49]]" in d
+    assert d.count("- weekly | decisions |") == 1   # the old shape was replaced, not added to

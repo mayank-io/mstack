@@ -142,6 +142,7 @@ def build_page_index(cfg: Config) -> dict[str, list[str]]:
 class DecisionReport:
     done: list[dict] = field(default_factory=list)
     unknown: list[dict] = field(default_factory=list)
+    not_applied: list[dict] = field(default_factory=list)   # understood, refused by the target (code 10); final for the week
     skipped: list[dict] = field(default_factory=list)
     routes: list[dict] = field(default_factory=list)
     touched: list[str] = field(default_factory=list)
@@ -151,7 +152,7 @@ class DecisionReport:
 
     def to_json(self) -> dict:
         d = asdict(self)
-        d["applied"], d["not_understood"] = len(self.done), len(self.unknown)
+        d["applied"], d["not_understood"], d["not_applied_count"] = len(self.done), len(self.unknown), len(self.not_applied)
         return d
 
 
@@ -608,8 +609,8 @@ def scan_weekly_text(cfg: Config, path: Path, text: str, ledger: dict, index: No
 
 
 def is_settled(ledger: dict, key: str) -> bool:
-    """A key the ledger holds with an outcome that needs no second look; a ``not understood`` or ``not applied`` entry is retried
-    when the user ticks or types the proposal again (the cause may be fixed by then)."""
+    """A key the ledger holds with an outcome that needs no second look. A ``not applied`` entry is final for its week (the
+    proposal comes back the next week); a ``not understood`` one is retried when the user fixes the line."""
     entry = ledger["keys"].get(key)
     return isinstance(entry, dict) and entry.get("result") in FINAL
 
@@ -861,6 +862,8 @@ def materialise(cfg: Config, r: Result, today: str, by: str, ledger: dict, index
             return [], RESULT_ALREADY, str(e)
         if e.code == 2:
             return [], RESULT_UNKNOWN, str(e)
+        if e.code == 10:   # the decision is understood and refused by its target (a public repo, a changed rule): said on the line, the run goes on
+            return [], RESULT_NOT_APPLIED, str(e)
         raise   # the vault, not the line, is at fault: nothing is recorded against the decision
     return changes, result, ""
 
@@ -952,10 +955,11 @@ def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], le
                         changes.append(Change(r.source.path, text, marked))
                         texts[r.source.path] = marked
                 if last_of_file[r.source.name] == id(r) and r.source.name in wrote_today and any(count_today(ledger, r.source.name, today)):
-                    a_n, u_n = count_today(ledger, r.source.name, today)   # from the ledger, so a run resumed after a crash counts the whole day
+                    a_n, u_n, n_n = count_today(ledger, r.source.name, today)   # from the ledger, so a run resumed after a crash counts the whole day
                     link = format_link(r.source.name)
-                    changes = add_daily_line(cfg, changes, today, f"- weekly | decisions | {a_n} applied, {u_n} not understood | {link}",
-                                             replaces=r"^- weekly \| decisions \| \d+ applied, \d+ not understood \| " + re.escape(link) + r"[ \t]*")
+                    refused = f", {n_n} not applied" if n_n else ""   # only when there is one: the documented shape stays as it was
+                    changes = add_daily_line(cfg, changes, today, f"- weekly | decisions | {a_n} applied, {u_n} not understood{refused} | {link}",
+                                             replaces=r"^- weekly \| decisions \| \d+ applied, \d+ not understood(?:, \d+ not applied)? \| " + re.escape(link) + r"[ \t]*")
             if from_ledger and not changes:
                 continue   # nothing new to write for a line the ledger already settled
             changes.append(ledger_change())
@@ -966,8 +970,10 @@ def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], le
             if any(res == RESULT_ROUTED and ledger["keys"].get(r.key, {}).get("result") == RESULT_ROUTED for r, res in mine):
                 continue
             counts = [str(e.get("result")) for e in ledger["keys"].values() if isinstance(e, dict) and e.get("source") == f"reply:{rid}"]
-            ledger.setdefault("replies", {})[rid] = {"processed_on": today, "applied": counts.count(RESULT_APPLIED),
-                                                     "not_understood": counts.count(RESULT_UNKNOWN)}
+            entry = {"processed_on": today, "applied": counts.count(RESULT_APPLIED), "not_understood": counts.count(RESULT_UNKNOWN)}
+            if counts.count(RESULT_NOT_APPLIED):   # only when there is one, so the journal's shape is unchanged otherwise
+                entry["not_applied"] = counts.count(RESULT_NOT_APPLIED)
+            ledger.setdefault("replies", {})[rid] = entry
         final = ledger_change()
         if final.after != (final.before or ""):
             verify_unchanged([final])
@@ -987,10 +993,10 @@ def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], le
     record(report, done, reply_ids)
 
 
-def count_today(ledger: dict, file_name: str, today: str) -> tuple[int, int]:
-    """(applied, not understood) ledger entries written today for one weekly file."""
+def count_today(ledger: dict, file_name: str, today: str) -> tuple[int, int, int]:
+    """(applied, not understood, not applied) ledger entries written today for one weekly file."""
     entries = [e for e in ledger["keys"].values() if isinstance(e, dict) and e.get("source") == f"file:{file_name}" and e.get("applied_on") == today]
-    return sum(e.get("result") == RESULT_APPLIED for e in entries), sum(e.get("result") == RESULT_UNKNOWN for e in entries)
+    return tuple(sum(e.get("result") == res for e in entries) for res in (RESULT_APPLIED, RESULT_UNKNOWN, RESULT_NOT_APPLIED))
 
 
 def combine_outcomes(outcomes: list[tuple[str, str, str]]) -> tuple[str, str, str]:
@@ -1038,6 +1044,8 @@ def record(report: DecisionReport, done: list[tuple[Result, str, str]], reply_id
             report.done.append(entry)
         elif result == RESULT_UNKNOWN:
             report.unknown.append(entry)
+        elif result == RESULT_NOT_APPLIED and not isinstance(r, SkippedLine):
+            report.not_applied.append(entry)
         else:
             report.skipped.append(entry)
     report.reply_ids = list(reply_ids)
@@ -1085,8 +1093,8 @@ def mark_routes(cfg: Config, keys: list[dict], today: str, now: dt.datetime, git
             entry_line, entry_week, entry_source = previous.get("line", ""), previous.get("week"), previous.get("source", "route")
         ledger["keys"][key] = {"applied_on": today, "result": word, "detail": clip_echo(normalise_line(detail)), "line": clip_echo(entry_line),
                                "week": entry_week, "source": entry_source}
-        (report.done if ok else report.unknown).append({"key": key, "result": word, "detail": detail})
-    if not report.done and not report.unknown:
+        (report.done if ok else report.not_applied).append({"key": key, "result": word, "detail": detail})   # a refused route: understood, not applied
+    if not report.done and not report.not_applied:
         return report
     changes.append(Change(ledger_path(cfg), ledger_before, dump_ledger(ledger)))
     if not apply:
@@ -1130,9 +1138,9 @@ def run_decisions(cfg: Config, args, today: str, git_dir: Path | None, out: Text
     if as_json:
         print(json.dumps(report.to_json()), file=out)
     elif args.apply:
-        print(f"decisions: {len(report.done)} applied, {len(report.unknown)} not understood, {len(report.skipped)} skipped, {len(report.routes)} route(s)",
-              file=sys.stderr)
-    return 0 if (report.done or report.unknown or report.routes or report.skipped or report.reply_ids) else 3
+        print(f"decisions: {len(report.done)} applied, {len(report.unknown)} not understood, {len(report.not_applied)} not applied, "
+              f"{len(report.skipped)} skipped, {len(report.routes)} route(s)", file=sys.stderr)
+    return 0 if (report.done or report.unknown or report.not_applied or report.routes or report.skipped or report.reply_ids) else 3
 
 
 def apply_pending(cfg: Config, today: str, now: dt.datetime, git_dir: Path | None, apply: bool, out: TextIO, replies_file: str | None = None,

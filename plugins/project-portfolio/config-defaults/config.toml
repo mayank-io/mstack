@@ -56,3 +56,37 @@ proposal_cap = 10
 hygiene_cap = 10
 excerpt_lines = 60
 quiet_minutes = 30
+
+# Optional (M4). Where an approved lesson may land. memory_dir and undo_dir are absolute, outside the vault, not symlinks,
+# and not nested in each other; empty memory_dir: the memory target is not applied. public_repos are refused as repo-agents targets.
+# vault_before: the '## ' heading of the vault AGENTS.md the vault section goes before; empty: at the end.
+[lessons]
+memory_dir = ""
+undo_dir = ""
+public_repos = []
+repo_heading = "## Lessons from the portfolio"
+vault_heading = "### Lessons from the portfolio"
+vault_before = ""
+page_heading = "## Lessons"
+vault_max = 40
+
+# Optional (M4). How many ideas get a Why drafted a week, and the sizes of what the model reads.
+[ideas]
+why_per_week = 3
+excerpt_chars = 600
+body_chars = 3000
+fragment_chars = 1200
+
+# Optional (M4). The structure review: the signal store (a .json file relative to [weekly].dir) and its thresholds.
+[structure]
+store = ".structure-signals.json"
+weeks = 6
+keep_weeks = 12
+min_signals = 3
+streams = 2
+homes = 2
+stakeholders = 2
+captures = 5
+tasks = 30
+state_lines = 40
+idle_weeks = 8

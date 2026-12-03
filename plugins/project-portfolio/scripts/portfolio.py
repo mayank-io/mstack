@@ -36,6 +36,7 @@ Exit codes
   7  a file changed between the plan and the write (nothing written, re-run)
   8  a generated input was refused (weekly model pack, heading check)
   9  unexpected failure
+  10 understood but not applied: the target refused it (promote-lesson: a public repo, a dirty file, a changed rule)
 """
 from __future__ import annotations
 

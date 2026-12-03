@@ -49,6 +49,24 @@ CAPTURE_DEFAULTS = {"max_children": 6, "max_points": 20, "digest": "off"}
 CAPTURE_INT_KEYS = ("max_children", "max_points")
 CAPTURE_CEILINGS = {"max_children": 50, "max_points": 200}   # a receipt must stay readable; digest is read from phase 8d on
 CAPTURE_DIGEST_VALUES = ("off", "daily")
+# [lessons], [ideas] and [structure] are optional (M4): lesson promotion targets, idea Why drafting, the structure signals.
+LESSONS_DEFAULTS = {
+    "memory_dir": "",                 # absolute, not a symlink; empty: the memory target is not applied
+    "undo_dir": "",                   # absolute; required with memory_dir: the pre-write copies for the memory target
+    "public_repos": [],               # absolute paths refused as repo-agents targets (a repo without `visibility: private` is refused anyway)
+    "repo_heading": "## Lessons from the portfolio",
+    "vault_heading": "### Lessons from the portfolio",
+    "vault_before": "",               # a '## ' heading the vault section goes before; empty: at the end of the vault AGENTS.md
+    "page_heading": "## Lessons",
+    "vault_max": 40,
+}
+IDEAS_DEFAULTS = {"why_per_week": 3, "excerpt_chars": 600, "body_chars": 3000, "fragment_chars": 1200}
+STRUCTURE_RESERVED = {".decisions-ledger.json", "suppressed.json"}   # the weekly dir's other state files: the signal store never takes their name
+STRUCTURE_DEFAULTS = {
+    "store": ".structure-signals.json",   # relative, under [weekly].dir
+    "weeks": 6, "keep_weeks": 12, "min_signals": 3, "streams": 2, "homes": 2, "stakeholders": 2, "captures": 5, "tasks": 30,
+    "state_lines": 40, "idle_weeks": 8,
+}
 # [weekly] and the per-type vocabularies are optional (M3): these defaults apply when the section or a key is absent.
 WEEKLY_DEFAULTS = {
     "dir": "Notes/Projects/Weekly",
@@ -171,6 +189,41 @@ class WeeklyConfig:
 
 
 @dataclass
+class LessonsConfig:
+    memory_dir: str
+    undo_dir: str
+    public_repos: list[str]
+    repo_heading: str
+    vault_heading: str
+    vault_before: str
+    page_heading: str
+    vault_max: int
+
+
+@dataclass
+class IdeasConfig:
+    why_per_week: int
+    excerpt_chars: int
+    body_chars: int
+    fragment_chars: int
+
+
+@dataclass
+class StructureConfig:
+    store: str
+    weeks: int
+    keep_weeks: int
+    min_signals: int
+    streams: int
+    homes: int
+    stakeholders: int
+    captures: int
+    tasks: int
+    state_lines: int
+    idle_weeks: int
+
+
+@dataclass
 class Config:
     vault: Path
     git_dir: str
@@ -188,6 +241,9 @@ class Config:
     triage: TriageConfig = field(default_factory=lambda: load_triage_section({}))
     weekly: WeeklyConfig = field(default_factory=lambda: load_weekly_section({}))
     capture: CaptureConfig = field(default_factory=lambda: load_capture_section({}))
+    lessons: LessonsConfig = field(default_factory=lambda: load_lessons_section({}))
+    ideas: IdeasConfig = field(default_factory=lambda: load_ideas_section({}))
+    structure: StructureConfig = field(default_factory=lambda: load_structure_section({}))
     task_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["task_statuses"]))
     idea_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["idea_statuses"]))
     lesson_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["lesson_statuses"]))
@@ -284,6 +340,128 @@ def load_weekly_section(data: dict) -> WeeklyConfig:
     return WeeklyConfig(weekly_dir=d, **ints)
 
 
+def _section(data, name: str, defaults: dict) -> dict:
+    if not isinstance(data, dict):
+        raise PortfolioError(2, f"config [{name}] must be a table")
+    unknown = set(data) - set(defaults)
+    if unknown:
+        raise PortfolioError(2, f"config [{name}] has unknown keys: {', '.join(sorted(unknown))}")
+    return {k: data.get(k, v) for k, v in defaults.items()}
+
+
+def _positive_ints(name: str, vals: dict, keys) -> dict:
+    out = {}
+    for key in keys:
+        val = vals[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise PortfolioError(2, f"config {name}.{key} must be a positive integer, got {val!r}")
+        out[key] = val
+    return out
+
+
+def _real(name: str, path: Path) -> Path:
+    """``path.resolve()``, with a symlink loop or a bad name refused as a config error rather than a crash."""
+    try:
+        return path.resolve()
+    except (RuntimeError, ValueError, OSError) as e:
+        raise PortfolioError(2, f"config {name} cannot be resolved: {e}") from None
+
+
+def _absolute_dir(name: str, val) -> str:
+    """An absolute directory path, or empty; never a symlink (a target that moves under the config is refused), never a file.
+    Checked when the config loads; a writer checks again before it writes."""
+    if not isinstance(val, str):
+        raise PortfolioError(2, f"config {name} must be a string, got {val!r}")
+    if not val:
+        return ""
+    if "\x00" in val:
+        raise PortfolioError(2, f"config {name} must not contain a NUL byte")
+    path = Path(val).expanduser()
+    if not path.is_absolute():
+        raise PortfolioError(2, f"config {name} must be an absolute path or empty, got {val!r}")
+    if ".." in path.parts:
+        raise PortfolioError(2, f"config {name} must not contain '..', got {val!r}")
+    real = _real(name, path)
+    if real != path or any(a.is_symlink() for a in (path, *path.parents)):   # resolve() leaves a symlink loop as it is
+        raise PortfolioError(2, f"config {name} must not be or pass through a symlink, got {val!r}; use {str(real)!r}")
+    if path.exists() and not path.is_dir():
+        raise PortfolioError(2, f"config {name} exists and is not a directory: {val!r}")
+    return str(path)
+
+
+def _fold(path: Path) -> str:
+    """A path's text as a case-insensitive, normalisation-insensitive disk sees it (macOS APFS by default)."""
+    return unicodedata.normalize("NFC", str(path)).casefold().rstrip("/")
+
+
+def _inside(path: Path, root: Path) -> bool:
+    """``path`` is ``root`` or under it, on a disk that may ignore case and Unicode normalisation: the text is compared folded,
+    and the nearest existing ancestor of ``path`` is compared with samefile against ``root`` (which catches firmlinks too)."""
+    real_root = root.resolve()
+    p, r = _fold(path), _fold(real_root)
+    if p == r or p.startswith(r + "/"):
+        return True
+    if not real_root.exists():
+        return False
+    existing = next((a for a in (path, *path.parents) if a.exists()), None)
+    return existing is not None and any(same_file(a, real_root) for a in (existing, *existing.parents))
+
+
+def is_public_repo(cfg: Config, repo: Path) -> bool:
+    """``repo`` is one of ``[lessons].public_repos`` however it is spelled (case, symlink, firmlink). Use this, never a string test."""
+    return any(_inside(repo.expanduser(), Path(r)) and _inside(Path(r), repo.expanduser()) for r in cfg.lessons.public_repos)
+
+
+def load_lessons_section(data: dict) -> LessonsConfig:
+    """The optional ``[lessons]`` table (M4): where an approved lesson may land, and the headings it lands under."""
+    v = _section(data, "lessons", LESSONS_DEFAULTS)
+    memory_dir, undo_dir = _absolute_dir("lessons.memory_dir", v["memory_dir"]), _absolute_dir("lessons.undo_dir", v["undo_dir"])
+    if memory_dir and not undo_dir:
+        raise PortfolioError(2, "config lessons.undo_dir is required when lessons.memory_dir is set (the memory target's undo copies go there)")
+    if memory_dir and undo_dir:
+        m, u = Path(memory_dir), Path(undo_dir)
+        if _inside(m, u) or _inside(u, m):
+            raise PortfolioError(2, f"config lessons.undo_dir {undo_dir!r} and lessons.memory_dir {memory_dir!r} must not be the same or nested")
+    repos = v["public_repos"]
+    if not isinstance(repos, list) or not all(isinstance(r, str) and r and "\x00" not in r and Path(r).expanduser().is_absolute() for r in repos):
+        raise PortfolioError(2, f"config lessons.public_repos must be a list of absolute paths, got {repos!r}")
+    for key, level in (("repo_heading", "##"), ("vault_heading", "###"), ("vault_before", "##"), ("page_heading", "##")):
+        val = v[key]
+        if key == "vault_before" and val == "":
+            continue
+        if not isinstance(val, str) or not re.fullmatch(rf"{level} (?!#)[^\x00-\x1f\x7f\u2028\u2029]*\S", val):
+            raise PortfolioError(2, f"config lessons.{key} must be a one-line '{level} ' heading, got {val!r}")
+    ints = _positive_ints("lessons", v, ("vault_max",))
+    # resolved, so a repo is matched by its real path whichever spelling the config or the project page uses
+    return LessonsConfig(memory_dir, undo_dir, [str(_real("lessons.public_repos", Path(r).expanduser())) for r in repos], v["repo_heading"], v["vault_heading"],
+                         v["vault_before"], v["page_heading"], ints["vault_max"])
+
+
+def load_ideas_section(data: dict) -> IdeasConfig:
+    """The optional ``[ideas]`` table (M4): how many ideas get a Why drafted a week, and the excerpt and fragment sizes."""
+    v = _section(data, "ideas", IDEAS_DEFAULTS)
+    return IdeasConfig(**_positive_ints("ideas", v, tuple(IDEAS_DEFAULTS)))
+
+
+def load_structure_section(data: dict) -> StructureConfig:
+    """The optional ``[structure]`` table (M4): the signal store (relative, under the weekly dir) and the thresholds, all positive."""
+    v = _section(data, "structure", STRUCTURE_DEFAULTS)
+    store = v["store"]
+    parts = Path(store).parts if isinstance(store, str) else ()
+    if not isinstance(store, str) or not parts or Path(store).is_absolute() or ".." in parts:
+        raise PortfolioError(2, f"config structure.store must be a relative path under weekly.dir without '..', got {store!r}")
+    if "\x00" in store:
+        raise PortfolioError(2, "config structure.store must not contain a NUL byte")
+    store = str(Path(store))   # normalised: 'a/./b.json' is 'a/b.json'
+    name = Path(store).name
+    if name.casefold() == ".json" or not name.casefold().endswith(".json") or name.casefold() in {n.casefold() for n in STRUCTURE_RESERVED}:   # the disk ignores case
+        raise PortfolioError(2, f"config structure.store must name its own .json file (not {', '.join(sorted(STRUCTURE_RESERVED))}), got {v['store']!r}")
+    ints = _positive_ints("structure", v, tuple(k for k in STRUCTURE_DEFAULTS if k != "store"))
+    if ints["keep_weeks"] < ints["weeks"]:
+        raise PortfolioError(2, f"config structure.keep_weeks ({ints['keep_weeks']}) must be at least structure.weeks ({ints['weeks']})")
+    return StructureConfig(store=store, **ints)
+
+
 VOCAB_KEYS = set(REQUIRED_KEYS["vocab"]) | set(NOTE_VOCAB_DEFAULTS)
 
 
@@ -373,9 +551,23 @@ def load_config(path: Path) -> Config:
             raise PortfolioError(2, f"config weekly.dir {weekly.weekly_dir!r} overlaps triage.{name} {getattr(triage, name)!r}; the weekly files and the note dirs must be disjoint")
     note_vocab = load_note_vocab(voc)
     capture = load_capture_section(data.get("capture", {}))
+    lessons = load_lessons_section(data.get("lessons", {}))
+    for name in ("memory_dir", "undo_dir"):   # outside the vault: a copy inside it would be mirrored, indexed and listed as a note
+        d = getattr(lessons, name)
+        if d and _inside(Path(d), vault):
+            raise PortfolioError(2, f"config lessons.{name} {d!r} is inside the vault; it must be outside it")
+    ideas = load_ideas_section(data.get("ideas", {}))
+    structure = load_structure_section(data.get("structure", {}))
+    store = wdir / structure.store   # a symlink in the weekly dir must not carry the store out of it, or onto the ledger
+    real_store = _real("structure.store", store)
+    if real_store == wdir or not real_store.is_relative_to(wdir) or any(a.is_symlink() for a in (store, *store.parents) if a.is_relative_to(wdir) and a != wdir):
+        raise PortfolioError(2, f"config structure.store {structure.store!r} must stay inside weekly.dir and pass through no symlink")
+    if any(same_file(real_store, wdir / r) for r in STRUCTURE_RESERVED):
+        raise PortfolioError(2, f"config structure.store {structure.store!r} is the same file as a weekly state file")
     return Config(vault, str(v["git_dir"]), v["projects_dir"], v["archived_dir"], v["daily_notes_dir"],
                   v["daily_notes_heading"], v["register_page"], p["project_prefix"], p["program_prefix"],
                   list(voc["statuses"]), list(voc["areas"]), voc["history_heading"], voc["inputs_heading"], triage, weekly, capture,
+                  lessons, ideas, structure,
                   note_vocab["task_statuses"], note_vocab["idea_statuses"], note_vocab["lesson_statuses"], note_vocab["bys"])
 
 
@@ -1158,7 +1350,10 @@ def run_git(git_dir: Path, work_tree: Path, *args: str) -> subprocess.CompletedP
 def tag_mirror(cfg: Config, command: str, touched: list[Path]) -> str:
     """Commit the touched paths if they carry uncommitted edits, then tag HEAD. The caller holds the lock."""
     git_dir = Path(cfg.git_dir).expanduser()
-    rel = [str(p.relative_to(cfg.vault)) for p in touched if p.exists()]
+    root = cfg.vault.resolve()
+    # only the vault's own files, compared by real path so any spelling of the vault matches: a repo AGENTS.md or a memory
+    # file has no restore point here (its own git, or its undo copy, is the undo); a symlink out of the vault is not the vault's
+    rel = list(dict.fromkeys(r for r in (_vault_rel(p, root) for p in touched if p.exists()) if r))
     if rel:
         r = run_git(git_dir, cfg.vault, "status", "--porcelain", "-uall", "--", *rel)
         if r.returncode != 0:
@@ -1175,6 +1370,22 @@ def tag_mirror(cfg: Config, command: str, touched: list[Path]) -> str:
             if r.returncode != 0:
                 raise PortfolioError(6, f"git commit of the current pages failed: {r.stderr.strip()}")
     return _tag_head(cfg, git_dir, command)
+
+
+def _vault_rel(p: Path, root: Path) -> str | None:
+    """The path git knows ``p`` by inside the vault ``root`` (resolved), or None: not a file, or not the vault's.
+    A file symlink is named by the link, not its target, so the file the writer replaces is the one snapshotted; a link
+    that leads out of the vault is not the vault's. The vault is matched however it is spelled (case, firmlink)."""
+    if p.is_dir() or not p.resolve().is_file():
+        return None
+    target = p.resolve()
+    if not (target.is_relative_to(root) or _inside(target, root)):
+        return None
+    named = p.parent.resolve() / p.name
+    if named.is_relative_to(root):
+        return str(named.relative_to(root))
+    anc = next((a for a in named.parents if same_file(a, root)), None)   # the vault reached under another spelling
+    return str(named.relative_to(anc)) if anc is not None else None
 
 
 def _tag_head(cfg: Config, git_dir: Path, command: str) -> str:
