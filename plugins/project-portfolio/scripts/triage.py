@@ -472,25 +472,43 @@ def _card_url(line: str) -> str | None:
     return clean_url(m.group(1)) if m else None
 
 
+HOST_ALIASES = {"twitter.com": "x.com", "youtu.be": "youtube.com"}   # a card may name the site's main host for a short-link or old-name share
+CARD_META_RX = re.compile(r"\(@\w{1,30}\).*\b(?:likes?|replies|reply|reposts?|retweets?|views?)\b", re.I)   # "Name (@handle) 1.1K likes · 28 replies"
+
+
+def _canon_host(host: str) -> str:
+    """A host as a card compares it: lower case, no ``www.``, ``m.`` or ``mobile.``, a known alias folded onto its site."""
+    h = host.strip().casefold()
+    for prefix in ("www.", "mobile.", "m."):
+        if h.startswith(prefix):
+            h = h[len(prefix):]
+            break
+    return HOST_ALIASES.get(h, h)
+
+
 def _card_host(url: str) -> str:
-    return (urlsplit(url).hostname or "").casefold().removeprefix("www.")
+    """The canonical host of a link, or "" when the mail's text is no parseable URL (``https://[bad``)."""
+    try:
+        return _canon_host(urlsplit(url).hostname or "")
+    except ValueError:
+        return ""
 
 
-def strip_link_cards(body: str) -> str:
-    """Remove the link-preview card a share sheet puts under a shared link; the link itself stays once.
+def strip_link_cards(body: str, aliases: dict[str, list[str]]) -> str:
+    """Remove the furniture of the link-preview card a share sheet puts around a shared link; never the user's words.
 
-    In plain text the card is one run of non-blank lines (no blank line inside) holding the link, the card's own lines, and a line
-    that is the link's host and nothing else (``example.com``, a leading ``www.`` ignored). Inside such a run these go:
+    In plain text a card sits in one run of non-blank lines and ends with a line that is a host name and nothing else
+    (``x.com``). That host line binds to the nearest link above it in the run, and only when that link has the same site (``www.``,
+    ``m.`` and ``mobile.`` ignored; ``twitter.com`` is ``x.com``, ``youtu.be`` is ``youtube.com``) and no other link and no capture line
+    sits between them. For such a card these lines go, and nothing else:
 
-    - every line between the link's first line and the host line that is not a link: the page title or the post's metadata
-      (``Name (@handle) 1.1K likes · 28 replies``);
-    - the host line itself, and every repeat of the link's line after the first;
-    - when an ``[image: …]`` line sits directly above the link's first line: that image line and every line of the run above it,
-      which is the preview text the card shows next to its picture (often cut off with an ellipsis).
+    - the host line;
+    - between the card's first copy of the link and the host line, a post's metadata line (``Name (@handle) 1.1K likes · 28 replies``);
+    - repeats of the link after its first copy (the first copy stays: it is the capture's link);
+    - an ``[image: …]`` line directly above the card's first copy of the link.
 
-    Nothing else is touched: a run with no host line is the user's text, lines after the host line in the run stay, and so does any
-    line set off by a blank line above or below the card. A remark typed on the line directly above a card that has a picture, with
-    no blank line between, cannot be told from the preview text and goes with it."""
+    Text the card shows (a page title, a post's preview text) stays: it reads as the user's points, and the receipt leaves out a point
+    that turns out to be the clipped page's own text. A run with no host line is untouched."""
     lines = (body or "").replace("\r\n", "\n").split("\n")
     drop: set[int] = set()
     i = 0
@@ -501,20 +519,25 @@ def strip_link_cards(body: str) -> str:
         start = i
         while i < len(lines) and lines[i].strip():
             i += 1
-        run = range(start, i)
-        links = {k: _card_url(lines[k]) for k in run}
-        for k in run:   # each host line closes the card of the first link above it that has that host
-            word = lines[k].strip().casefold().removeprefix("www.")
-            if links[k] or k in drop or "." not in word or " " in word:
+        links = {k: _card_url(lines[k]) for k in range(start, i)}
+        for k in range(start, i):
+            word = lines[k].strip()
+            if links[k] or k in drop or "." not in word or " " in word or "/" in word:
                 continue
-            first = next((j for j in range(start, k) if links[j] and _card_host(links[j]) == word), None)
-            if first is None:
+            j = next((j for j in range(k - 1, start - 1, -1) if links[j]), None)   # the nearest link above
+            if j is None or _card_host(links[j]) != _canon_host(word) or not _card_host(links[j]):
                 continue
+            if any(not links[m] and _grammar_line(lines[m].strip(), aliases) is not None for m in range(j + 1, k)):
+                continue   # a capture line between: the host line is not this link's card
+            first = j   # walk back over this link's own card: its copies and its metadata, never across another link or other text
+            while first - 1 >= start and (links[first - 1] == links[j] or CARD_META_RX.search(lines[first - 1])):
+                first -= 1
+            first = next(m for m in range(first, j + 1) if links[m] == links[j])
             drop.add(k)
-            drop.update(j for j in range(first + 1, k) if not links[j])
-            drop.update(j for j in range(first + 1, i) if links[j] == links[first])
+            drop.update(m for m in range(first + 1, k) if not links[m] and CARD_META_RX.search(lines[m]))
+            drop.update(m for m in range(first + 1, i) if links[m] == links[j])
             if first > start and IMAGE_LINE_RX.match(lines[first - 1].strip()):
-                drop.update(range(start, first))
+                drop.add(first - 1)
     return "\n".join(ln for k, ln in enumerate(lines) if k not in drop)
 
 
@@ -551,10 +574,10 @@ def _more_lines(rest: list[str]) -> str:
     return f"(and {n} more line{'s' if n != 1 else ''}: {joined})"
 
 
-def _drop_trailing_signoffs(points: list[Point], last_child: int) -> list[Point]:
-    """The mail's last points, under its last capture, while they read as a sign-off (``thnx, -ab``, a wrapped sign-off joined into
-    one line): never a point. A ``Thanks`` above a list or above another capture is content and stays."""
-    while points and points[-1].child == last_child and SIGNOFF_RX.match(points[-1].text.strip()):
+def _drop_trailing_signoffs(points: list[tuple[str, int, bool]], last_child: int) -> list[tuple[str, int, bool]]:
+    """The mail's last points, prose under its last capture, while they read as a sign-off (``thnx,`` over ``sam``, read as one line):
+    never a point. A bullet (``- -v``) is always the user's, and so is a ``Thanks`` above a list or above another capture."""
+    while points and points[-1][2] and points[-1][1] == last_child and SIGNOFF_RX.match(points[-1][0].strip()):
         points = points[:-1]
     return points
 
@@ -567,7 +590,7 @@ def parse_many(subject: str, body: str, *, cfg: Config, has_attachment: bool = F
     ``max_points`` points."""
     aliases = cfg.triage.type_aliases
     forwarded_subject = bool(re.match(r"\s*fwd?\s*:", subject or "", re.I))
-    body = strip_link_cards(body or "")   # a share sheet's preview card is the page's text, never the user's
+    body = strip_link_cards(body or "", aliases)   # a share sheet's preview card is the page's text, never the user's
     if _blank(subject or ""):   # the first body line stands in for the subject, after quotes, images and signatures are gone; its bullet marker is not part of it
         lines, forwarded = _body_lines(body or "", aliases, forwarded_subject=forwarded_subject)
         idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
@@ -612,11 +635,11 @@ def parse_many(subject: str, body: str, *, cfg: Config, has_attachment: bool = F
             return Parsed(error=cap.error, error_code=cap.error_code)
         if share_sheet and forwarded:
             cap.body = (cap.body + "\n\n" + forwarded).strip()
-        points = [Point(" ".join(x[1].split("\n")), 1) for x in other_items] if share_sheet else []
-        return Parsed(children=[cap], points=_drop_trailing_signoffs(points, 1))
+        flagged = [(" ".join(x[1].split("\n")), 1, x[0] == "prose") for x in other_items] if share_sheet else []
+        return Parsed(children=[cap], points=[Point(t, c) for t, c, _ in _drop_trailing_signoffs(flagged, 1)])
     # several captures: the subject is child 1 when it is grammar, else a point on child 1
     sources: list[dict] = []      # first, body lines, is_subject, type, has link
-    points: list[tuple[str, int]] = []
+    points: list[tuple[str, int, bool]] = []   # (text, child, read from prose)
     overflow: list[str] = []
     seen_urls: set[str] = set()
     if subject_is_grammar:
@@ -626,7 +649,7 @@ def parse_many(subject: str, body: str, *, cfg: Config, has_attachment: bool = F
         if attached_url:
             seen_urls.add(clean_url(attached_url))
     else:
-        points.append((normalise(subj_line, "")[0], 1))
+        points.append((normalise(subj_line, "")[0], 1, False))
     max_children = cfg.capture.max_children
     for kind, core, cap in items:
         if kind == "grammar" and cap is not None:
@@ -651,7 +674,7 @@ def parse_many(subject: str, body: str, *, cfg: Config, has_attachment: bool = F
             continue
         takes_prose = bool(sources) and sources[-1]["type"] in BODY_TYPES and not (sources[-1]["type"] == "clip" and sources[-1]["link"])
         if kind == "bullet" or not takes_prose:
-            points.append((flat, current))
+            points.append((flat, current, kind == "prose"))
     children: list[ParsedCapture] = []
     for src in sources:
         is_subject = src["subject"]
@@ -672,15 +695,15 @@ def parse_many(subject: str, body: str, *, cfg: Config, has_attachment: bool = F
         if not is_subject and src.get("bare_url") and cap.type == "clip" and cap.url and cap.scope is None and not cap.tags and children and (children[0].scope or children[0].tags) and sources[0]["subject"]:
             cap.scope, cap.tags, cap.inherited = children[0].scope, list(children[0].tags), True
         children.append(cap)
+    kept = [(t, c) for t, c, _ in _drop_trailing_signoffs(points, len(children))]
     max_points = cfg.capture.max_points
-    if len(points) > max_points:
-        text, child = points[max_points - 1]
-        rest = [t for t, _ in points[max_points:]]
-        points = points[:max_points - 1] + [(f"{text} {_more_lines(rest)}", child)]
+    if len(kept) > max_points:
+        text, child = kept[max_points - 1]
+        rest = [t for t, _ in kept[max_points:]]
+        kept = kept[:max_points - 1] + [(f"{text} {_more_lines(rest)}", child)]
     if len(overflow) > max_points:
         overflow = overflow[:max_points - 1] + [f"{overflow[max_points - 1]} {_more_lines(overflow[max_points:])}"]
-    points = [(core, len(children)) for core in overflow] + points
-    return Parsed(children=children, points=_drop_trailing_signoffs([Point(t, c) for t, c in points], len(children)))
+    return Parsed(children=children, points=[Point(t, c) for t, c in [(core, len(children)) for core in overflow] + kept])
 
 
 # ------------------------------------------------------------ corrections ----
@@ -812,7 +835,9 @@ def parse_corrections(text: str, cfg: Config) -> list[Correction]:
             n, mark, rest = int(m.group(1)), m.group(2), m.group(3)
             c = _classify_reply_line(rest, cfg, pages, for_child=True)
             if c.mode == "point":
-                out.append(Correction("point", rest if mark else first))   # "1. text" is numbering; "2 more ideas" is a sentence
+                # "2 compare with the deck" and "2. compare …" are remarks on item 2; the whole line rides along in `capture`, so a mail
+                # with no item 2 reads "2 more ideas" as the sentence it then is
+                out.append(Correction("point", rest, child=n, capture={"line": first}) if n >= 1 else Correction("point", first))
                 continue
             if n < 1:
                 out.append(Correction("error", "there is no child 0"))

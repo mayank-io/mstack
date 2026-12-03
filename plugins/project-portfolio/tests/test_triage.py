@@ -431,41 +431,72 @@ def test_parse_many_subject_repeated_in_body_is_one_capture(cfg):
 
 
 SHARED = "https://x.example.com/someone/status/123?a=k1&s=43"
-CARD_MAIL = ("Un modèle est très bon en SEO. Demandez-lui un audit complet de\nvotre site, dans l'ordre d'un vrai consultant, puis juger la\ncon…\n"
-             f"[image: avatar_400x400.jpg]\n<{SHARED}>\nSample Author (@sample_handle) 1.1K likes · 28 replies\n<{SHARED}>\nx.example.com\n<{SHARED}>\n<{SHARED}>\n")
+PREVIEW = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do\neiusmod tempor incididunt ut labore et dolore\nmagna…"
+CARD = (f"[image: avatar_400x400.jpg]\n<{SHARED}>\nSample Author (@sample_handle) 1.1K likes · 28 replies\n<{SHARED}>\nx.example.com\n<{SHARED}>\n<{SHARED}>\n")
+CARD_MAIL = PREVIEW + "\n" + CARD
 
 
-def test_strip_link_cards_drops_the_preview_card_and_keeps_the_link_once():
-    assert tr.strip_link_cards(CARD_MAIL).strip() == f"<{SHARED}>"
-    # a remark set off by a blank line, above or below, survives; so does one typed directly under the host line
-    got = tr.strip_link_cards(f"Worth a test on our site\n\n{CARD_MAIL}\nCompare with the audit we ran")
-    assert got.split("\n") == ["Worth a test on our site", "", f"<{SHARED}>", "", "Compare with the audit we ran"]
-    assert tr.strip_link_cards(f"{SHARED}\nA page title\nx.example.com\nmy own remark") == f"{SHARED}\nmy own remark"
-    # no picture above the link: the lines above it are the user's
-    assert tr.strip_link_cards(f"read this\n{SHARED}\nA page title\nwww.x.example.com") == f"read this\n{SHARED}"
-    # no host line, or a host that is not the link's, or a sentence naming the host: nothing is a card
+@pytest.fixture
+def aliases(cfg):
+    return cfg.triage.type_aliases
+
+
+def test_strip_link_cards_drops_only_the_cards_furniture(aliases):
+    """The image line, the metadata line, the host line and repeats of the link go; the preview text and every remark stay."""
+    assert tr.strip_link_cards(CARD_MAIL, aliases).strip() == f"{PREVIEW}\n<{SHARED}>"
+    got = tr.strip_link_cards(f"Worth a test on our site\n\n{CARD_MAIL}\nCompare with the audit we ran", aliases)
+    assert got.split("\n") == ["Worth a test on our site", "", *PREVIEW.split("\n"), f"<{SHARED}>", "", "Compare with the audit we ran"]
+    assert tr.strip_link_cards(f"{SHARED}\nA page title\nx.example.com\nmy own remark", aliases) == f"{SHARED}\nA page title\nmy own remark"
+    assert tr.strip_link_cards(f"read this\n{SHARED}\nwww.x.example.com", aliases) == f"read this\n{SHARED}"
     for body in (f"{SHARED}\nA page title", f"{SHARED}\nA page title\nother.example.org", f"{SHARED}\nx.example.com is slow today",
                  f"x.example.com\n{SHARED}", f"[image: a.png]\n{SHARED}"):
-        assert tr.strip_link_cards(body) == body
+        assert tr.strip_link_cards(body, aliases) == body
 
 
-def test_parse_many_share_sheet_card_is_never_points(cfg):
-    """A shared post's preview card (its text in another language, the author's metadata line, the bare host) is not the user's words."""
+def test_strip_link_cards_binds_the_host_line_to_the_nearest_link_only(aliases):
+    a, b = "https://x.com/a/status/1", "https://x.com/b/status/2"
+    body = f"{a}\ncheck pricing\n<{b}>\nSample Author (@sample_handle) 3 likes · 1 reply\nx.com"
+    assert tr.strip_link_cards(body, aliases) == f"{a}\ncheck pricing\n<{b}>"   # the remark between two same-host links stays
+    yt = "https://youtube.com/watch?v=abc"
+    body = f"{yt}\nPreview of a talk\n[image: a.jpg]\n<{b}>\nSample Author (@sample_handle) 3 likes · 1 reply\nx.com"
+    assert tr.strip_link_cards(body, aliases) == f"{yt}\nPreview of a talk\n<{b}>"   # the other link above the image card stays
+    body = f"Todo, beta: try it\n[image: a.jpg]\n<{b}>\nx.com"
+    assert tr.strip_link_cards(body, aliases) == f"Todo, beta: try it\n<{b}>"   # a capture above an image card stays
+    body = f"<{b}>\nTodo, beta: try it\nx.com"
+    assert tr.strip_link_cards(body, aliases) == body   # a capture line between: no card
+    short = "https://youtu.be/abc?si=k"
+    assert tr.strip_link_cards(f"[image: thumb.jpg]\n<{short}>\nA talk on caching\nwww.youtube.com", aliases) == f"<{short}>\nA talk on caching"
+    assert tr.strip_link_cards(f"<https://mobile.twitter.com/a/status/1>\nx.com", aliases) == "<https://mobile.twitter.com/a/status/1>"
+
+
+def test_strip_link_cards_survives_a_malformed_link(aliases, cfg):
+    body = "https://[bad\nx.com"
+    assert tr.strip_link_cards(body, aliases) == body
+    assert tr.parse_many("Idea, alpha: x", body, cfg=cfg).children[0].type == "idea"
+
+
+def test_parse_many_share_sheet_card_leaves_only_the_preview_text(cfg):
+    """The card's metadata line and host are never points; its preview text is (the receipt hides it when it is the page's own text)."""
+    flat = " ".join(PREVIEW.split("\n"))
     got = tr.parse_many("Some page title", CARD_MAIL, cfg=cfg)
-    assert got.points == [] and [(c.type, c.url) for c in got.children] == [("clip", SHARED)] and "@sample_handle" not in got.children[0].body
-    got = tr.parse_many("Clip: use the model for SEO", f"{SHARED}\n{CARD_MAIL}", cfg=cfg)
+    assert [p.text for p in got.points] == [flat] and [(c.type, c.url) for c in got.children] == [("clip", SHARED)]
+    got = tr.parse_many("Clip: use the model for SEO", f"{SHARED}\n{CARD}", cfg=cfg)
     assert got.points == [] and len(got.children) == 1 and got.children[0].url == SHARED
     got = tr.parse_many("Clip: use the model for SEO", f"{CARD_MAIL}\ntry it on the blog first", cfg=cfg)
-    assert [p.text for p in got.points] == ["try it on the blog first"]
+    assert [p.text for p in got.points] == [flat, "try it on the blog first"]
 
 
-def test_parse_many_lowercase_dash_name_under_a_signoff_is_no_point(cfg):
-    for body in (f"{SHARED}\nthnx,\n-sam", f"{SHARED}\n\n\nthnx,\n-sam\n\n", f"{SHARED}\nThanks\n-alex", f"{SHARED}\nthnx, -sam"):
+def test_parse_many_signoffs_are_no_points_but_bullets_are(cfg):
+    for body in (f"{SHARED}\nthnx,\n-sam", f"{SHARED}\n\n\nthnx,\n-sam\n\n", f"{SHARED}\nThanks\n-alex", f"{SHARED}\nthnx, -sam", f"{SHARED}\nthnx,\nsam"):
         got = tr.parse_many("Clip: a post about a lunch", body, cfg=cfg)
-        assert got.points == [] and got.children[0].body == SHARED, body
+        assert got.points == [], body
     assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a\n-beta", cfg=cfg).points] == ["a", "-beta"]   # no sign-off above: content
     got = tr.parse_many("Idea, alpha: x", "- compare with the deck\nthnx, -sam", cfg=cfg)   # one line joined: still a sign-off
     assert [p.text for p in got.points] == ["compare with the deck"]
+    got = tr.parse_many("Todo, beta: CLI flags", "- add dry-run\n- -v", cfg=cfg)   # a bullet is never a sign-off
+    assert [p.text for p in got.points] == ["add dry-run", "-v"]
+    got = tr.parse_many("Idea, alpha: x", "- a\nthnx,\nsam", cfg=cfg)   # a wrapped prose sign-off, read as one line
+    assert [p.text for p in got.points] == ["a"]
 
 
 def test_parse_many_extra_word_captures_are_held_children_not_points(cfg):
@@ -611,8 +642,10 @@ MANY_CORRECTIONS = [
     ("mc8", "compare it with last year", [("point", "compare it with last year", None, None)]),
     ("mc9", "thanks", [("none", "", None, None)]),
     ("mc10", "signed in\n2 drop", [("resume", "signed in", None, None), ("drop", "drop", None, 2)]),
-    ("mc11", "1. compare with the deck", [("point", "compare with the deck", None, None)]),
-    ("mc12", "2 more ideas tomorrow", [("point", "2 more ideas tomorrow", None, None)]),
+    ("mc11", "1. compare with the deck", [("point", "compare with the deck", None, 1)]),
+    ("mc12", "2 more ideas tomorrow", [("point", "more ideas tomorrow", None, 2)]),   # the worker reads the whole line when there is no item 2
+    ("mc12b", "2 compare with the deck", [("point", "compare with the deck", None, 2)]),
+    ("mc12c", "2. compare with the deck", [("point", "compare with the deck", None, 2)]),
     ("mc13", "beta\n> quoted\nthanks", [("scope", "beta", None, None)]),
     ("mc14", "Idea, beta:", [("error", "empty title", None, None)]),
     ("mc15", "", [("none", "", None, None)]),
@@ -639,7 +672,7 @@ MANY_CORRECTIONS = [
     ("mc29b", "task is done", [("point", "task is done", None, None)]),
     ("mc29c", "Notes are in the doc", [("point", "Notes are in the doc", None, None)]),
     ("mc29d", "Idea looks good, compare with the deck", [("point", "Idea looks good, compare with the deck", None, None)]),
-    ("mc29e", "2 note that it is late", [("point", "2 note that it is late", None, None)]),
+    ("mc29e", "2 note that it is late", [("point", "note that it is late", None, 2)]),
     ("mc29f", "Idea", [("type", "idea", None, None)]),
     ("mc30", "drop 2, 3", [("drop", "drop", None, 2), ("drop", "drop", None, 3)]),
     ("mc30b", "drop 2 and 3", [("drop", "drop", None, 2), ("drop", "drop", None, 3)]),
@@ -667,7 +700,7 @@ MANY_CORRECTIONS = [
     ("mc39e", "Thanks!\nAlex", [("none", "", None, None)]),
     ("mc40", "Note that the deck slipped. We should tell Alice.", [("point", "Note that the deck slipped. We should tell Alice", None, None)]),
     ("mc40b", "Task is done: check the email", [("point", "Task is done: check the email", None, None)]),
-    ("mc40c", "2 Note that the deck slipped. Tell Alice.", [("point", "2 Note that the deck slipped. Tell Alice", None, None)]),
+    ("mc40c", "2 Note that the deck slipped. Tell Alice.", [("point", "Note that the deck slipped. Tell Alice", None, 2)]),
     ("mc41", "2 drop 2, 3", [("error", "two child numbers in '2 drop 2, 3'", None, None)]),
     ("mc41b", "2 drop 2", [("drop", "drop", None, 2)]),
     ("mc42", "2 Clip, beta: Post by someone", [("line", "Clip, beta: Post by someone", None, 2)]),
@@ -682,7 +715,8 @@ def test_parse_corrections(cfg, cid, text, expect):
     got = tr.parse_corrections(text, cfg)
     assert [(c.mode, c.value, c.scope, c.child) for c in got] == expect
     adds = [c for c in got if c.mode == "add"]
-    assert all(c.capture["type"] in ("idea", "clip") and c.capture["error"] is None for c in adds) and all(c.capture is None for c in got if c.mode != "add")
+    assert all(c.capture["type"] in ("idea", "clip") and c.capture["error"] is None for c in adds)
+    assert all(c.capture is None for c in got if c.mode not in ("add", "point")) and all(c.capture["line"].startswith(str(c.child)) and c.capture["line"].endswith(c.value) for c in got if c.mode == "point" and c.child)
 
 
 def test_note_type_routes_to_clippings_and_logs_like_a_clip(cfg):
