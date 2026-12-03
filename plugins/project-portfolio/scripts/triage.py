@@ -30,6 +30,7 @@ import sys
 import traceback
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # sibling modules, also under python -I / -P
 
@@ -62,7 +63,7 @@ OUTLOOK_SEP_RX = re.compile(r"^_{20,}$")
 QUOTE_ON_RX = re.compile(r"^On .{0,200}wrote:$", re.I)
 # a sign-off is the whole line: the word, punctuation, at most one short name after a comma ("thanks, -ab"); "Best idea is…" is content
 SIGNOFF_RX = re.compile(r"^(?:thanks|thank you|thx|thnx|cheers|(?:kind |best |warm )?regards|best(?: wishes)?)(?:[,.!]+\s*-?\s?\w{1,20}|[,.!]*)$|^-\w{1,3}$", re.I)
-NAME_LINE_RX = re.compile(r"^-?[A-Z][A-Za-z'.-]*(?: [A-Z][A-Za-z'.-]*)?$")   # "Alex", "Alex Smith", "-Alex": one or two Title Case words, never a bullet ("- Ravi"), so "drop it", "beta", "Put it in beta", "Call Ravi Tomorrow" stay
+NAME_LINE_RX = re.compile(r"^-?[A-Z][A-Za-z'.-]*(?: [A-Z][A-Za-z'.-]*)?$|^-[a-z][a-z'.-]{0,19}$")   # "Alex", "Alex Smith", "-Alex", "-alex": one or two Title Case words, or one word stuck to a dash, never a bullet ("- Ravi"), so "drop it", "beta", "Put it in beta", "Call Ravi Tomorrow" stay
 SIG_TRAIL_RX = re.compile(r"^(?:[+(]?\d[\d ()./-]{6,}|\[image:[^\]]*\]|[A-Z][\w.&'-]*(?: [A-Z&][\w.&'-]*)*,\s*[A-Z].*)$")   # a phone, an inline image, "CEO, Example Inc" under a sign-off
 RESUME_RX = re.compile(r"^(?:(?:ok(?:ay)?|done|yes|all set)[,.!]?\s+)?(?:i'?m\s+|i\s+(?:have\s+|am\s+)?)?(?:signed|logged)\s+(?:back\s+)?in\b(?:[\s,.!]+(?:now|thanks|thank you))?[\s,.!]*$", re.I)
 NUMBERED_RX = re.compile(r"^(\d{1,4})([.)]?)\s+(\S.*)$")   # a longer number is text, not a child address
@@ -465,6 +466,58 @@ def _body_lines(body: str, aliases: dict[str, list[str]], *, forwarded_subject: 
     return (_strip_signoff(kept, aliases) if signoff else kept), forwarded
 
 
+def _card_url(line: str) -> str | None:
+    """The cleaned link when the line is a link and nothing else (bare or in angle brackets), else None."""
+    m = re.fullmatch(r"<?(https?://[^\s<>]+)>?", line.strip(), re.I)
+    return clean_url(m.group(1)) if m else None
+
+
+def _card_host(url: str) -> str:
+    return (urlsplit(url).hostname or "").casefold().removeprefix("www.")
+
+
+def strip_link_cards(body: str) -> str:
+    """Remove the link-preview card a share sheet puts under a shared link; the link itself stays once.
+
+    In plain text the card is one run of non-blank lines (no blank line inside) holding the link, the card's own lines, and a line
+    that is the link's host and nothing else (``example.com``, a leading ``www.`` ignored). Inside such a run these go:
+
+    - every line between the link's first line and the host line that is not a link: the page title or the post's metadata
+      (``Name (@handle) 1.1K likes · 28 replies``);
+    - the host line itself, and every repeat of the link's line after the first;
+    - when an ``[image: …]`` line sits directly above the link's first line: that image line and every line of the run above it,
+      which is the preview text the card shows next to its picture (often cut off with an ellipsis).
+
+    Nothing else is touched: a run with no host line is the user's text, lines after the host line in the run stay, and so does any
+    line set off by a blank line above or below the card. A remark typed on the line directly above a card that has a picture, with
+    no blank line between, cannot be told from the preview text and goes with it."""
+    lines = (body or "").replace("\r\n", "\n").split("\n")
+    drop: set[int] = set()
+    i = 0
+    while i < len(lines):
+        if not lines[i].strip():
+            i += 1
+            continue
+        start = i
+        while i < len(lines) and lines[i].strip():
+            i += 1
+        run = range(start, i)
+        links = {k: _card_url(lines[k]) for k in run}
+        for k in run:   # each host line closes the card of the first link above it that has that host
+            word = lines[k].strip().casefold().removeprefix("www.")
+            if links[k] or k in drop or "." not in word or " " in word:
+                continue
+            first = next((j for j in range(start, k) if links[j] and _card_host(links[j]) == word), None)
+            if first is None:
+                continue
+            drop.add(k)
+            drop.update(j for j in range(first + 1, k) if not links[j])
+            drop.update(j for j in range(first + 1, i) if links[j] == links[first])
+            if first > start and IMAGE_LINE_RX.match(lines[first - 1].strip()):
+                drop.update(range(start, first))
+    return "\n".join(ln for k, ln in enumerate(lines) if k not in drop)
+
+
 def _classify_lines(lines: list[str], aliases: dict[str, list[str]]) -> list[tuple[str, str, ParsedCapture | None]]:
     """Each non-blank body line as (kind, text, capture): kind is 'grammar', 'bullet' or 'prose'. Consecutive prose lines are one
     paragraph; an indented continuation line belongs to the bullet above it."""
@@ -498,6 +551,14 @@ def _more_lines(rest: list[str]) -> str:
     return f"(and {n} more line{'s' if n != 1 else ''}: {joined})"
 
 
+def _drop_trailing_signoffs(points: list[Point], last_child: int) -> list[Point]:
+    """The mail's last points, under its last capture, while they read as a sign-off (``thnx, -ab``, a wrapped sign-off joined into
+    one line): never a point. A ``Thanks`` above a list or above another capture is content and stays."""
+    while points and points[-1].child == last_child and SIGNOFF_RX.match(points[-1].text.strip()):
+        points = points[:-1]
+    return points
+
+
 def parse_many(subject: str, body: str, *, cfg: Config, has_attachment: bool = False, attachment_name: str | None = None) -> Parsed:
     """Plan M3.5 §4.1: one capture per grammar line, the subject first; bullet lines that are not grammar are points on the
     preceding child; prose goes into the body of every child and is also a point when the child's type carries no text of its
@@ -506,6 +567,7 @@ def parse_many(subject: str, body: str, *, cfg: Config, has_attachment: bool = F
     ``max_points`` points."""
     aliases = cfg.triage.type_aliases
     forwarded_subject = bool(re.match(r"\s*fwd?\s*:", subject or "", re.I))
+    body = strip_link_cards(body or "")   # a share sheet's preview card is the page's text, never the user's
     if _blank(subject or ""):   # the first body line stands in for the subject, after quotes, images and signatures are gone; its bullet marker is not part of it
         lines, forwarded = _body_lines(body or "", aliases, forwarded_subject=forwarded_subject)
         idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
@@ -551,7 +613,7 @@ def parse_many(subject: str, body: str, *, cfg: Config, has_attachment: bool = F
         if share_sheet and forwarded:
             cap.body = (cap.body + "\n\n" + forwarded).strip()
         points = [Point(" ".join(x[1].split("\n")), 1) for x in other_items] if share_sheet else []
-        return Parsed(children=[cap], points=points)
+        return Parsed(children=[cap], points=_drop_trailing_signoffs(points, 1))
     # several captures: the subject is child 1 when it is grammar, else a point on child 1
     sources: list[dict] = []      # first, body lines, is_subject, type, has link
     points: list[tuple[str, int]] = []
@@ -618,7 +680,7 @@ def parse_many(subject: str, body: str, *, cfg: Config, has_attachment: bool = F
     if len(overflow) > max_points:
         overflow = overflow[:max_points - 1] + [f"{overflow[max_points - 1]} {_more_lines(overflow[max_points:])}"]
     points = [(core, len(children)) for core in overflow] + points
-    return Parsed(children=children, points=[Point(t, c) for t, c in points])
+    return Parsed(children=children, points=_drop_trailing_signoffs([Point(t, c) for t, c in points], len(children)))
 
 
 # ------------------------------------------------------------ corrections ----

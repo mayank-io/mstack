@@ -430,6 +430,44 @@ def test_parse_many_subject_repeated_in_body_is_one_capture(cfg):
     assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a\nRegards\nCall Ravi Tomorrow", cfg=cfg).points] == ["a", "Regards Call Ravi Tomorrow"]   # three Title Case words are a sentence, not a name
 
 
+SHARED = "https://x.example.com/someone/status/123?a=k1&s=43"
+CARD_MAIL = ("Un modèle est très bon en SEO. Demandez-lui un audit complet de\nvotre site, dans l'ordre d'un vrai consultant, puis juger la\ncon…\n"
+             f"[image: avatar_400x400.jpg]\n<{SHARED}>\nSample Author (@sample_handle) 1.1K likes · 28 replies\n<{SHARED}>\nx.example.com\n<{SHARED}>\n<{SHARED}>\n")
+
+
+def test_strip_link_cards_drops_the_preview_card_and_keeps_the_link_once():
+    assert tr.strip_link_cards(CARD_MAIL).strip() == f"<{SHARED}>"
+    # a remark set off by a blank line, above or below, survives; so does one typed directly under the host line
+    got = tr.strip_link_cards(f"Worth a test on our site\n\n{CARD_MAIL}\nCompare with the audit we ran")
+    assert got.split("\n") == ["Worth a test on our site", "", f"<{SHARED}>", "", "Compare with the audit we ran"]
+    assert tr.strip_link_cards(f"{SHARED}\nA page title\nx.example.com\nmy own remark") == f"{SHARED}\nmy own remark"
+    # no picture above the link: the lines above it are the user's
+    assert tr.strip_link_cards(f"read this\n{SHARED}\nA page title\nwww.x.example.com") == f"read this\n{SHARED}"
+    # no host line, or a host that is not the link's, or a sentence naming the host: nothing is a card
+    for body in (f"{SHARED}\nA page title", f"{SHARED}\nA page title\nother.example.org", f"{SHARED}\nx.example.com is slow today",
+                 f"x.example.com\n{SHARED}", f"[image: a.png]\n{SHARED}"):
+        assert tr.strip_link_cards(body) == body
+
+
+def test_parse_many_share_sheet_card_is_never_points(cfg):
+    """A shared post's preview card (its text in another language, the author's metadata line, the bare host) is not the user's words."""
+    got = tr.parse_many("Some page title", CARD_MAIL, cfg=cfg)
+    assert got.points == [] and [(c.type, c.url) for c in got.children] == [("clip", SHARED)] and "@sample_handle" not in got.children[0].body
+    got = tr.parse_many("Clip: use the model for SEO", f"{SHARED}\n{CARD_MAIL}", cfg=cfg)
+    assert got.points == [] and len(got.children) == 1 and got.children[0].url == SHARED
+    got = tr.parse_many("Clip: use the model for SEO", f"{CARD_MAIL}\ntry it on the blog first", cfg=cfg)
+    assert [p.text for p in got.points] == ["try it on the blog first"]
+
+
+def test_parse_many_lowercase_dash_name_under_a_signoff_is_no_point(cfg):
+    for body in (f"{SHARED}\nthnx,\n-sam", f"{SHARED}\n\n\nthnx,\n-sam\n\n", f"{SHARED}\nThanks\n-alex", f"{SHARED}\nthnx, -sam"):
+        got = tr.parse_many("Clip: a post about a lunch", body, cfg=cfg)
+        assert got.points == [] and got.children[0].body == SHARED, body
+    assert [p.text for p in tr.parse_many("Idea, alpha: x", "- a\n-beta", cfg=cfg).points] == ["a", "-beta"]   # no sign-off above: content
+    got = tr.parse_many("Idea, alpha: x", "- compare with the deck\nthnx, -sam", cfg=cfg)   # one line joined: still a sign-off
+    assert [p.text for p in got.points] == ["compare with the deck"]
+
+
 def test_parse_many_extra_word_captures_are_held_children_not_points(cfg):
     got = tr.parse_many("Todo, beta, gamma: call the clerk", "Idea, alpha: x", cfg=cfg)
     assert [(c.type, c.error_code) for c in got.children] == [("todo", "extra_word"), ("idea", None)] and got.points == []

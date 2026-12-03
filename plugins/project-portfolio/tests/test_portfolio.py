@@ -2116,13 +2116,17 @@ def test_config_capture_section_defaults_overrides_and_rejects(tmp_path):
     vault, cfg = make_vault(tmp_path)
     c = load(cfg)
     assert (c.capture.max_children, c.capture.max_points, c.capture.digest) == (6, 20, "off")
+    assert "clippings" in c.capture.receipt_hidden_tags and "inbox" in c.capture.receipt_hidden_tags
     assert c.triage.clippings_dir == "Clippings" and c.triage.type_aliases["note"] == ["note", "notes"]
     base = cfg.read_text()
     cfg.write_text(base + '\n[capture]\nmax_children = 3\ndigest = "daily"\n')
     c = load(cfg)
     assert (c.capture.max_children, c.capture.max_points, c.capture.digest) == (3, 20, "daily")
+    cfg.write_text(base + '\n[capture]\nreceipt_hidden_tags = ["clippings", "status/new"]\n')
+    assert load(cfg).capture.receipt_hidden_tags == ["clippings", "status/new"]
     for snippet, msg in [("[capture]\nmax_children = 0\n", "positive integer"), ("[capture]\nmax_points = true\n", "positive integer"),
-                         ('[capture]\ndigest = "weekly"\n', "digest must be one of"), ("[capture]\nbogus = 1\n", "unknown keys"), ('[capture]\nmax_points = "20"\n', "positive integer")]:
+                         ('[capture]\ndigest = "weekly"\n', "digest must be one of"), ("[capture]\nbogus = 1\n", "unknown keys"), ('[capture]\nmax_points = "20"\n', "positive integer"),
+                         ('[capture]\nreceipt_hidden_tags = "inbox"\n', "receipt_hidden_tags"), ('[capture]\nreceipt_hidden_tags = ["#inbox"]\n', "receipt_hidden_tags")]:
         cfg.write_text(base + "\n" + snippet)
         with pytest.raises(pc.PortfolioError) as e:
             load(cfg)

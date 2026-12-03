@@ -45,7 +45,9 @@ TRIAGE_DEFAULTS = {
 }
 CAPTURE_TYPES = tuple(TRIAGE_DEFAULTS["type_aliases"])
 # [capture] is optional (M3.5): how one mail splits into children and points.
-CAPTURE_DEFAULTS = {"max_children": 6, "max_points": 20, "digest": "off"}
+CAPTURE_DEFAULTS = {"max_children": 6, "max_points": 20, "digest": "off",
+                    # tags that say how a note arrived or that it waits for triage, not what it is about: a receipt leaves them out
+                    "receipt_hidden_tags": ["clippings", "inbox", "x-post", "linkedin-post", "youtube", "article", "reading"]}
 CAPTURE_INT_KEYS = ("max_children", "max_points")
 CAPTURE_CEILINGS = {"max_children": 50, "max_points": 200}   # a receipt must stay readable; digest is read from phase 8d on
 CAPTURE_DIGEST_VALUES = ("off", "daily")
@@ -177,6 +179,7 @@ class CaptureConfig:
     max_children: int
     max_points: int
     digest: str
+    receipt_hidden_tags: list[str] = field(default_factory=lambda: list(CAPTURE_DEFAULTS["receipt_hidden_tags"]))
 
 
 @dataclass
@@ -304,7 +307,7 @@ def load_triage_section(data: dict, areas: list[str] = ()) -> TriageConfig:
 
 
 def load_capture_section(data: dict) -> CaptureConfig:
-    """The optional ``[capture]`` table merged over CAPTURE_DEFAULTS: positive integers and a digest word."""
+    """The optional ``[capture]`` table merged over CAPTURE_DEFAULTS: positive integers, a digest word and a list of tag names."""
     if not isinstance(data, dict):
         raise PortfolioError(2, "config [capture] must be a table")
     unknown = set(data) - set(CAPTURE_DEFAULTS)
@@ -319,7 +322,10 @@ def load_capture_section(data: dict) -> CaptureConfig:
     digest = data.get("digest", CAPTURE_DEFAULTS["digest"])
     if digest not in CAPTURE_DIGEST_VALUES:
         raise PortfolioError(2, f"config capture.digest must be one of {', '.join(CAPTURE_DIGEST_VALUES)}, got {digest!r}")
-    return CaptureConfig(digest=digest, **ints)
+    hidden = data.get("receipt_hidden_tags", CAPTURE_DEFAULTS["receipt_hidden_tags"])
+    if not isinstance(hidden, list) or not all(isinstance(t, str) and t.strip() and not t.strip().startswith("#") for t in hidden):
+        raise PortfolioError(2, f"config capture.receipt_hidden_tags must be a list of tag names without '#', got {hidden!r}")
+    return CaptureConfig(digest=digest, receipt_hidden_tags=[t.strip() for t in hidden], **ints)
 
 
 def load_weekly_section(data: dict) -> WeeklyConfig:

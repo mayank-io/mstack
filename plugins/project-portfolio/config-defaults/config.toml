@@ -43,10 +43,12 @@ clippings_dir = "Clippings"
 daily_template = "Templates/Daily Note Template.md"
 
 # Optional (M3.5). How one mail splits: at most max_children capture lines, at most max_points bullet points; digest is "off" or "daily".
+# receipt_hidden_tags: tags a receipt leaves out because they say how a note arrived, not what it is about (names without '#').
 [capture]
 max_children = 6
 max_points = 20
 digest = "off"
+receipt_hidden_tags = ["clippings", "inbox", "x-post", "linkedin-post", "youtube", "article", "reading"]
 
 # Optional (M3). The weekly report: where the files go and the thresholds. Every key below has this default when absent.
 [weekly]
