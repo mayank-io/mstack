@@ -543,7 +543,19 @@ def test_render_unrouted_hygiene_and_monthly_icebox(tmp_path):
     text, _ = render(cfg, queue=pack)
     s8 = text.split("## 8. Unrouted and program inbox")[1].split("## 9.")[0]
     assert "| 17 | &#35; Fwd: a clip with a heading | unknown_scope | 3d |" in s8 and "voice note \\| with a pipe" in s8
-    assert "Waiting for the Mac: 1 item(s)." in s8 and "Sender holds (not routed): 2." in s8
+    assert "Behind a login wall: 1 item(s)." in s8 and "Sender holds (not routed): 2." in s8
+    old = json.loads((FIXTURES / "weekly_queue_pack.json").read_text())   # a pack from the M2 queue names the state needs_mac: read as needs_login
+    old["needs_mac"], old["metrics"]["needs_mac"] = old.pop("needs_login"), old["metrics"].pop("needs_login")
+    assert pw.validate_queue_pack(old)["needs_login"] == [{"id": 22, "subject": "https://x.com/u/status/1"}] and old["metrics"] == {"received": 9, "routed": 6, "median_route_minutes": 14, "needs_login": 1, "dropped": 0} and "needs_mac" not in old
+    both = {"held": [], "needs_mac": "bad", "needs_login": [{"id": 1, "subject": "x"}], "metrics": {"needs_mac": 9, "needs_login": 1}}   # both keys: the new one wins, the old one goes
+    assert pw.validate_queue_pack(both) == {"held": [], "needs_login": [{"id": 1, "subject": "x"}], "metrics": {"needs_login": 1}}
+    with pytest.raises(pw.PortfolioError, match="needs_login must be a list"):
+        pw.validate_queue_pack({"held": [], "needs_mac": "bad"})
+    old_file = tmp_path / "old_pack.json"
+    old_file.write_text(json.dumps({"held": [], "needs_mac": [{"id": 5, "subject": "https://x.com/u/status/5"}], "sender_holds": 0, "replies": 0, "metrics": {"routed": 1, "needs_mac": 1}}))
+    text_old, _ = render(cfg, queue=pw.load_queue_pack(old_file))
+    s8_old = text_old.split("## 8. Unrouted and program inbox")[1].split("## 9.")[0]
+    assert "Behind a login wall: 1 item(s)." in s8_old and "needs_login 1" in s8_old and "needs_mac" not in s8_old
     assert "| task | [[Program task]] | [[Program - Tooling]] | inbox |" in s8 and "Held in the daily notes this week:" in s8
     s9 = text.split("## 9. Hygiene")[1].split("## 11.")[0]
     assert "Lint:" in s9 and "Report notes (not counted in the headline):" in s9
@@ -1152,7 +1164,7 @@ def test_s11_queue_metrics_and_sender_holds_are_not_rows(tmp_path):
     text, _ = render(cfg, queue=pack)
     s8 = text.split("## 8.")[1].split("## 9.")[0]
     assert "from a stranger" not in s8 and "| 17 |" in s8 and "Sender holds (not routed): 2." in s8
-    assert "Capture metrics this week: received 9, routed 6, median_route_minutes 14, needs_mac 1, dropped 0; replies 0." in s8
+    assert "Capture metrics this week: received 9, routed 6, median_route_minutes 14, needs_login 1, dropped 0; replies 0." in s8
 
 
 def test_decisions_block_parses_as_commonmark(tmp_path):

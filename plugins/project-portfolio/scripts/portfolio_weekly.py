@@ -1086,14 +1086,14 @@ def render_unrouted(data: WeeklyData) -> list[str]:
         for h in held:
             out.append(f"| {format_cell(str(h.get('id', '?')))} | {format_cell(str(h.get('subject', '')))} | {format_cell(str(h.get('reason', h.get('last_error', ''))))} | {format_cell(str(h.get('age', '')))} |")
         out.append("")
-    if q and q.get("needs_mac"):
-        out += [f"Waiting for the Mac: {len(q['needs_mac'])} item(s).", ""]
+    if q and q.get("needs_login"):
+        out += [f"Behind a login wall: {len(q['needs_login'])} item(s).", ""]
     if q and q.get("sender_holds"):
         out += [f"Sender holds (not routed): {int(q['sender_holds'])}.", ""]
     if q and isinstance(q.get("metrics"), dict):
         m = q["metrics"]
         out += ["Capture metrics this week: " + ", ".join(f"{escape_text(str(k))} {escape_text(str(m[k]))}" for k in
-                                                          ("received", "routed", "median_route_minutes", "needs_mac", "dropped") if k in m)
+                                                          ("received", "routed", "median_route_minutes", "needs_login", "dropped") if k in m)
                 + (f"; replies {int(q['replies'])}" if isinstance(q.get("replies"), int) else "") + ".", ""]
     if data.held:
         out += ["Held in the daily notes this week:", ""] + [f"- {format_cell(h.date)} · " + " · ".join(format_cell(c) for c in h.cells[1:]) for h in data.held] + [""]
@@ -1548,7 +1548,15 @@ def read_decision_counters(text: str) -> tuple[int, int]:
 def validate_queue_pack(pack: object) -> dict:
     if not isinstance(pack, dict):
         raise PortfolioError(2, "queue pack is not a JSON object")
-    for key in ("held", "needs_mac"):
+    # a pack written before the M3.5 queue (2026-12-02) names the state `needs_mac`; it is read as `needs_login`, and the old key never kept
+    legacy = pack.pop("needs_mac", None)
+    if legacy is not None and "needs_login" not in pack:
+        pack["needs_login"] = legacy
+    if isinstance(pack.get("metrics"), dict):
+        legacy_metric = pack["metrics"].pop("needs_mac", None)
+        if legacy_metric is not None and "needs_login" not in pack["metrics"]:
+            pack["metrics"]["needs_login"] = legacy_metric
+    for key in ("held", "needs_login"):
         if not isinstance(pack.get(key, []), list) or not all(isinstance(x, dict) for x in pack.get(key, [])):
             raise PortfolioError(2, f"queue pack: {key} must be a list of objects")
     for key in ("sender_holds", "replies"):

@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     narr = sp.add_mutually_exclusive_group()
     narr.add_argument("--no-model", action="store_true", help="deterministic text only (the default when no --model-pack is given)")
     narr.add_argument("--model-pack", help="JSON file with the model's fragments, with --from-pack or --fill-slots; refused as a whole on any unsafe line (exit 8)")
-    sp.add_argument("--queue-pack", help="JSON file the agent wrote from the queue (held, needs_mac, sender_holds, metrics)")
+    sp.add_argument("--queue-pack", help="JSON file the agent wrote from the queue (held, needs_login, sender_holds, metrics)")
     sp.add_argument("--pack-out", help="write the frozen data pack here")
     sp.add_argument("--from-pack", help="render from a frozen data pack instead of collecting")
     sp.add_argument("--fill-slots", action="store_true", help="replace the slot blocks of the existing file with --model-pack, nothing else")
