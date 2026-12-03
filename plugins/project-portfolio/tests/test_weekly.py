@@ -674,7 +674,7 @@ def test_apply_writes_proposal_hashes_and_batches_to_the_ledger_last(tmp_path, c
     monkeypatch.setattr(pw, "write_changes", spy)
     rc, out, err = run(cfg, "--now", NOW, "--apply", "--json", capsys=capsys)
     assert rc == 0, err
-    assert order[0] == "Weekly 2026-W49.md" and order[1] == "2026-12-06.md" and order[-1] == ".decisions-ledger.json"
+    assert order[:3] == [".structure-signals.json", "Weekly 2026-W49.md", "2026-12-06.md"] and order[-1] == ".decisions-ledger.json"   # the store row lands with the report
     ledger = json.loads((vault / "Notes/Projects/Weekly/.decisions-ledger.json").read_text())
     summary = json.loads(out)
     assert set(ledger["proposals"]["2026-W49"]) == {str(p["n"]) for p in summary["proposals"]}
@@ -953,6 +953,22 @@ def test_shrink_pack_falls_back_to_the_commit_lists(tmp_path):
     data.commits[repo] = [pw.Commit("abc1234", "2026-12-02", "x" * 1000) for _ in range(500)]
     pw.shrink_pack(data)
     assert data.truncated and len(data.commits[repo]) == pw.REPO_COMMIT_SUBJECTS and len(data.to_json().encode()) <= pw.PACK_LIMIT
+
+
+def test_shrink_pack_bounds_the_model_copy_only_so_large_signals_keep_excerpts_and_commits(tmp_path):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    data = collect(cfg)
+    excerpts_before, commits_before = json.dumps(data.excerpts, sort_keys=True), {k: len(v) for k, v in data.commits.items()}
+    row = pw.SignalRow("project", "", "active", False, "m", False, people=["@P" * 50] * 100)
+    data.signals = {f"Project - S{i}": row for i in range(200)}
+    data.store_window = {"2026-W48": dict(data.signals)}
+    data.routed_rows = [{"id": i, "subject": "x" * 500, "pages": [], "people": []} for i in range(200)]
+    assert len(data.to_json().encode()) > pw.PACK_LIMIT and pw.model_pack_bytes(data) <= pw.PACK_LIMIT
+    pw.shrink_pack(data)
+    assert not data.truncated and json.dumps(data.excerpts, sort_keys=True) == excerpts_before and {k: len(v) for k, v in data.commits.items()} == commits_before
+    assert len(json.loads(data.to_json())["signals"]) == 200   # the pack file still holds the signals the render needs
+    view = pw.model_view(json.loads(data.to_json()) | {"queue": {"held": [], "routed": [{"id": 1}]}})
+    assert not {"signals", "store_window", "routed_rows", "repo_dirs"} & set(view) and view["queue"] == {"held": []}
 
 
 def test_from_pack_with_apply_still_checks_the_due_time(tmp_path, capsys):
@@ -1330,3 +1346,37 @@ def test_json_summary_lists_stale_and_batch_tasks(tmp_path, capsys):
     assert rc == 0 and summary["tag"].startswith("pre-weekly-") and "restore point" in err
     assert any(t["path"].endswith("Stale task.md") and t["age_source"] == "created" for t in summary["stale_tasks"])
     assert summary["batch_tasks"]["Project - Cold"] == ["Notes/Projects/Tasks/Cold task.md"] and "Project - Example" in summary["moved"]
+
+
+# ------------------------------------------------------------ PACK_VERSION 2 (M4 7b): structure rows ride in the pack
+def test_pack_version_2_carries_signals_and_refuses_a_version_1_pack(tmp_path, capsys):
+    vault, cfg, repo = make_vault(tmp_path, mirror=False)
+    data = collect(cfg)
+    assert pw.PACK_VERSION == 2 and data.pack_version == 2
+    example = data.signals["Project - Example"]
+    assert example.commits == 1 and example.repo_dirs == {} and example.milestone_moved and example.homes == 1   # a.txt is a root file
+    assert example.tasks == 7 and data.signals["Program - Tooling"].type == "program" and data.store_window == {}
+    assert pw.WeeklyData.from_json(data.to_json()) == data
+    pack = tmp_path / "pack.json"
+    run(cfg, "--now", NOW, "--pack-out", str(pack), capsys=capsys)
+    old = json.loads(pack.read_text())
+    pack.write_text(json.dumps(dict(old, pack_version=1)))
+    rc, _, err = run(cfg, "--now", NOW, "--from-pack", str(pack), capsys=capsys)
+    assert rc == 2 and "re-collect" in err
+    for bad in (dict(old, signals={"Project - Example": {"type": "project"}}), dict(old, store_window={"not a week": {}}),
+                dict(old, repo_dirs={"x": "sorter"}), {k: v for k, v in old.items() if k != "signals"},
+                dict(old, routed_rows=[{"id": 1, "subject": "s", "pages": "Project - Example", "people": []}]),
+                dict(old, routed_rows=[{"subject": "s", "pages": [], "people": []}])):
+        pack.write_text(json.dumps(bad))
+        rc, _, err = run(cfg, "--now", NOW, "--from-pack", str(pack), capsys=capsys)
+        assert rc == 2 and "unexpected shape" in err, err
+
+
+def test_queue_pack_routed_rows_are_checked_and_optional(tmp_path):
+    assert pw.validate_queue_pack({"held": []}) == {"held": []}
+    assert pw.validate_queue_pack({"routed": [{"id": 1, "subject": "s", "scope": None}]})["routed"][0]["subject"] == "s"
+    assert pw.validate_queue_pack({"routed": [{"id": "m-7", "subject": "s"}]})["routed"][0]["id"] == "m-7"
+    for bad in ({"routed": {}}, {"routed": ["x"]}, {"routed": [{"id": 1, "subject": 3}]}, {"routed": [{"id": 1, "subject": "s", "scope": 1}]},
+                {"routed": [{"subject": "s", "scope": None}]}, {"routed": [{"id": True, "subject": "s"}]}, {"routed": [{"id": None, "subject": "s"}]}):
+        with pytest.raises(pc.PortfolioError):
+            pw.validate_queue_pack(bad)

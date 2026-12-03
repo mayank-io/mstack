@@ -1,0 +1,370 @@
+{
+ "_comment": "Synthetic inputs for tests/test_structure.py. pages/ go to Notes/Projects, people/ to Notes/People, notes/ to Clippings (the notes routed captures were filed as). Per week: the Alpha page snapshot is alpha/<week>.md; tasks are the task notes per page (statuses cycle todo, done, in-progress; one dropped task per page is added and never counted); commits are made in the named repo on the date with the files; routed rows are the queue pack's routed list.",
+ "repos": [
+  "alpha-ops",
+  "beta-api",
+  "beta-web"
+ ],
+ "weeks": {
+  "2026-W44": {
+   "tasks": {
+    "Project - Alpha": 9,
+    "Project - Beta": 5
+   },
+   "commits": [
+    [
+     "alpha-ops",
+     "2026-10-26",
+     [
+      "sorter/detect.py"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-10-28",
+     [
+      "sorter/model.py",
+      "Makefile"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-11-01",
+     [
+      "sorter/eval.py"
+     ]
+    ]
+   ],
+   "routed": [
+    {
+     "id": 101,
+     "subject": "sorter: jam on belt four",
+     "scope": "Project - Alpha"
+    },
+    {
+     "id": 102,
+     "subject": "loose note with no scope",
+     "scope": null
+    }
+   ]
+  },
+  "2026-W45": {
+   "tasks": {
+    "Project - Alpha": 10,
+    "Project - Beta": 5
+   },
+   "commits": [
+    [
+     "alpha-ops",
+     "2026-11-03",
+     [
+      "ops/deploy.sh"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-11-06",
+     [
+      "ops/cron.txt",
+      "PROJECT.md"
+     ]
+    ],
+    [
+     "beta-api",
+     "2026-11-04",
+     [
+      "src/api.py"
+     ]
+    ]
+   ],
+   "routed": [
+    {
+     "id": 110,
+     "subject": "Re: 10:30 sync",
+     "scope": "Project - Alpha"
+    }
+   ]
+  },
+  "2026-W46": {
+   "tasks": {
+    "Project - Alpha": 12,
+    "Project - Beta": 5
+   },
+   "commits": [
+    [
+     "alpha-ops",
+     "2026-11-09",
+     [
+      "sorter/detect.py"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-11-10",
+     [
+      "docs/audit.md"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-11-12",
+     [
+      "sorter/model.py",
+      "docs/plan.md"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-11-15",
+     [
+      "sorter/eval.py"
+     ]
+    ]
+   ],
+   "routed": [
+    {
+     "id": 103,
+     "subject": "sorter: jam numbers for @Partner B Re Pricing Deck",
+     "scope": "Project - Alpha"
+    },
+    {
+     "id": 104,
+     "subject": "Todo, sorter: retune the belt",
+     "scope": "Program - Omega › Project - Alpha"
+    }
+   ]
+  },
+  "2026-W47": {
+   "tasks": {
+    "Project - Alpha": 12,
+    "Project - Beta": 5
+   },
+   "commits": [
+    [
+     "alpha-ops",
+     "2026-11-18",
+     [
+      "sorter/labels.csv"
+     ]
+    ]
+   ],
+   "routed": [
+    {
+     "id": 105,
+     "subject": "sorter: label backlog",
+     "scope": "alpha",
+     "note": "A note that does not exist"
+    },
+    {
+     "id": 111,
+     "subject": "Todo, alpha: tidy the belt",
+     "scope": "Project - Alpha"
+    },
+    {
+     "id": 106,
+     "subject": "Idea: a second belt vendor",
+     "scope": "Project - Alpha"
+    },
+    {
+     "id": 107,
+     "subject": "sorter: not ours",
+     "scope": "Project - Nowhere"
+    }
+   ]
+  },
+  "2026-W48": {
+   "tasks": {
+    "Project - Alpha": 13,
+    "Project - Beta": 5
+   },
+   "commits": [
+    [
+     "alpha-ops",
+     "2026-11-25",
+     [
+      "ops/backup.sh"
+     ]
+    ],
+    [
+     "beta-api",
+     "2026-11-24",
+     [
+      "src/routes.py"
+     ]
+    ]
+   ],
+   "routed": [
+    {
+     "id": 108,
+     "subject": "Re: sorter: follow-up on jams",
+     "scope": "Project - Beta",
+     "note": "Sorter follow-up"
+    }
+   ]
+  },
+  "2026-W49": {
+   "tasks": {
+    "Project - Alpha": 14,
+    "Project - Beta": 5
+   },
+   "commits": [
+    [
+     "alpha-ops",
+     "2026-11-30",
+     [
+      "sorter/a.py"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-12-01",
+     [
+      "sorter/b.py"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-12-02",
+     [
+      "sorter/c.py"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-12-03",
+     [
+      "sorter/d.py"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-12-04",
+     [
+      "sorter/e.py",
+      "README.md"
+     ]
+    ],
+    [
+     "alpha-ops",
+     "2026-12-07",
+     [
+      "ops/next-week.sh"
+     ]
+    ]
+   ],
+   "routed": [
+    {
+     "id": 109,
+     "subject": "Call with @CA Lead about the demo",
+     "scope": "Project - Alpha"
+    }
+   ]
+  }
+ },
+ "expected": {
+  "Project - Alpha": {
+   "2026-W44": {
+    "milestone": "Widget sorting M2",
+    "milestone_moved": true,
+    "repo_dirs": {
+     "alpha-ops": [
+      "sorter"
+     ]
+    },
+    "commits": 3,
+    "people": [
+     "@Client A"
+    ],
+    "capture_tokens": {
+     "sorter": 1
+    },
+    "tasks": 9,
+    "state_lines": 18
+   },
+   "2026-W45": {
+    "milestone": "Widget sorting M2",
+    "milestone_moved": false,
+    "repo_dirs": {
+     "alpha-ops": [
+      "ops"
+     ]
+    },
+    "commits": 2,
+    "people": [],
+    "capture_tokens": {},
+    "tasks": 10,
+    "state_lines": 18
+   },
+   "2026-W46": {
+    "milestone": "Audit alpha A0",
+    "milestone_moved": true,
+    "repo_dirs": {
+     "alpha-ops": [
+      "docs",
+      "sorter"
+     ]
+    },
+    "commits": 4,
+    "people": [
+     "@Client A",
+     "@Partner B"
+    ],
+    "capture_tokens": {
+     "sorter": 2
+    },
+    "tasks": 12,
+    "state_lines": 22
+   },
+   "2026-W47": {
+    "milestone": "Audit alpha A0",
+    "milestone_moved": false,
+    "repo_dirs": {
+     "alpha-ops": [
+      "sorter"
+     ]
+    },
+    "commits": 1,
+    "people": [
+     "@Partner B"
+    ],
+    "capture_tokens": {
+     "sorter": 1
+    },
+    "tasks": 12,
+    "state_lines": 22
+   },
+   "2026-W48": {
+    "milestone": "Audit alpha A0",
+    "milestone_moved": false,
+    "repo_dirs": {
+     "alpha-ops": [
+      "ops"
+     ]
+    },
+    "commits": 1,
+    "people": [],
+    "capture_tokens": {
+     "sorter": 1
+    },
+    "tasks": 13,
+    "state_lines": 24
+   },
+   "2026-W49": {
+    "milestone": "Widget sorting M3",
+    "milestone_moved": true,
+    "repo_dirs": {
+     "alpha-ops": [
+      "sorter"
+     ]
+    },
+    "commits": 5,
+    "people": [
+     "@Client A"
+    ],
+    "capture_tokens": {},
+    "tasks": 14,
+    "state_lines": 24
+   }
+  }
+ }
+}

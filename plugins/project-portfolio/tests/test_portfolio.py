@@ -2472,7 +2472,8 @@ def test_structure_cfg_refuses_bad_values(tmp_path):
     base = cfg.read_text()
     for snippet, msg in [('[structure]\nstore = "/abs/store.json"\n', "relative path"), ('[structure]\nstore = "../x.json"\n', "relative path"),
                          ("[structure]\nmin_signals = 0\n", "positive integer"), ("[structure]\ncaptures = -1\n", "positive integer"),
-                         ("[structure]\nweeks = 13\n", "keep_weeks"), ("[structure]\nextra = 1\n", "unknown keys")]:
+                         ("[structure]\nweeks = 13\n", "keep_weeks"), ("[structure]\nidle_weeks = 13\n", "idle_weeks (13)"),
+                         ("[structure]\nextra = 1\n", "unknown keys")]:
         cfg.write_text(base + "\n" + snippet)
         with pytest.raises(pc.PortfolioError) as e:
             load(cfg)

@@ -1,0 +1,5 @@
+---
+type: company
+---
+
+# @Vendor Co

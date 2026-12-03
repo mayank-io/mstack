@@ -457,8 +457,9 @@ def load_structure_section(data: dict) -> StructureConfig:
     if name.casefold() == ".json" or not name.casefold().endswith(".json") or name.casefold() in {n.casefold() for n in STRUCTURE_RESERVED}:   # the disk ignores case
         raise PortfolioError(2, f"config structure.store must name its own .json file (not {', '.join(sorted(STRUCTURE_RESERVED))}), got {v['store']!r}")
     ints = _positive_ints("structure", v, tuple(k for k in STRUCTURE_DEFAULTS if k != "store"))
-    if ints["keep_weeks"] < ints["weeks"]:
-        raise PortfolioError(2, f"config structure.keep_weeks ({ints['keep_weeks']}) must be at least structure.weeks ({ints['weeks']})")
+    if ints["keep_weeks"] < max(ints["weeks"], ints["idle_weeks"]):   # the scorer reads weeks rows, fold-back idle_weeks rows
+        raise PortfolioError(2, f"config structure.keep_weeks ({ints['keep_weeks']}) must be at least structure.weeks ({ints['weeks']}) "
+                                f"and structure.idle_weeks ({ints['idle_weeks']})")
     return StructureConfig(store=store, **ints)
 
 

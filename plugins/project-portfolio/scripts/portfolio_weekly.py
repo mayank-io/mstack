@@ -29,6 +29,10 @@ from portfolio_core import (
     read_exact, resolve_daily_note_path, run_git, scrubbed_git_env, tag_mirror, verify_unchanged, write_changes,
 )
 from portfolio_report import Finding, collect_pages, lint_vault, plan_register, resolve_repo
+from portfolio_structure import (
+    SignalRow, check_routed_rows, collect_signals, is_routed_id, collect_structure_inputs, load_store, person_links, plan_store_change, rows_from_json, store_note,
+    weeks_from_json, window_before,
+)
 
 DUE_HOUR = 18
 SLOT_NAMES = ("headline", "project_detail", "ideas_proposed", "next_week")
@@ -48,7 +52,7 @@ EXCLUDED_COMMIT_RX = re.compile(r"^(portfolio: snapshot before|M1 Stream)")
 GIT_TIMEOUT = 20
 REPO_COMMIT_SUBJECTS = 40
 IDEA_EXCERPT_LINES = 30
-PACK_VERSION = 1
+PACK_VERSION = 2   # 2 (M4 7b): signals, store_window, repo_dirs and the ProjectInfo signal fields
 PROMOTE_TARGETS = ("project", "repo-agents", "vault-agents", "memory")
 # Phase 6c sets this to the decisions grammar's recogniser so a model fragment can never carry a line the parser would read.
 GRAMMAR_HOOK: Callable[[str], bool] | None = None
@@ -123,6 +127,9 @@ class ProjectInfo:
     next_step: str             # first unchecked item under **Next steps:**, "" when none
     waiting: str               # the **Waiting on you:** line, "" when none
     path: str                  # vault-relative
+    tasks: int = 0             # tasks naming the page whose status is not dropped (structure signals)
+    state_lines: int = 0       # non-blank lines under ## Current State & Next Steps
+    people: list[str] = field(default_factory=list)   # [[@Name]] links anywhere on the page
 
 
 @dataclass
@@ -221,6 +228,7 @@ class WeeklyData:
     commits: dict[str, list[Commit]] = field(default_factory=dict)         # repo path -> commits in the week
     repo_pages: dict[str, list[str]] = field(default_factory=dict)         # repo path -> pages listing it
     repo_errors: list[str] = field(default_factory=list)
+    repo_dirs: dict[str, list[str]] = field(default_factory=dict)          # repo path -> top-level directories its week's commits changed
     routed: list[CaptureLine] = field(default_factory=list)
     held: list[CaptureLine] = field(default_factory=list)
     ingests: list[str] = field(default_factory=list)
@@ -242,6 +250,9 @@ class WeeklyData:
     hygiene: list[str] = field(default_factory=list)
     proposals: list[Proposal] = field(default_factory=list)
     truncated: bool = False
+    signals: dict[str, SignalRow] = field(default_factory=dict)                     # this week's structure rows, page -> row
+    store_window: dict[str, dict[str, SignalRow]] = field(default_factory=dict)     # earlier stored rows, week -> page -> row
+    routed_rows: list[dict] = field(default_factory=list)                           # the queue's routed captures resolved: {id, subject, pages, people}
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=1, ensure_ascii=False, sort_keys=True)
@@ -271,6 +282,12 @@ class WeeklyData:
             for key, klass in typed.items():
                 kw[key] = [build(klass, item) for item in kw.get(key, [])]
             kw["commits"] = {k: [build(Commit, c) for c in v] for k, v in kw.get("commits", {}).items()}
+            missing = [k for k in ("signals", "store_window", "routed_rows") if k not in raw]
+            if missing:
+                raise TypeError(f"a version {PACK_VERSION} pack needs {', '.join(missing)}")
+            kw["signals"] = rows_from_json(kw["signals"])
+            kw["store_window"] = weeks_from_json(kw["store_window"])
+            kw["routed_rows"] = check_routed_rows(kw["routed_rows"])
             for item in kw.get("waiting", []):
                 if not isinstance(item, dict) or set(item) < {"page", "text"} or not all(isinstance(v, str) for v in item.values()):
                     raise TypeError("waiting entry needs page and text, as strings")
@@ -281,7 +298,7 @@ class WeeklyData:
                 validate_queue_pack(kw["queue"])
             data = cls(**kw)
             check_field_types(data, skip=("queue", "commits", "excerpts", "decisions_pending", "program_inbox", "waiting"))
-            for name in ("repo_pages", "batch_tasks"):
+            for name in ("repo_pages", "batch_tasks", "repo_dirs"):
                 if not all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v) for k, v in getattr(data, name).items()):
                     raise TypeError(f"{name} must map names to lists of strings")
             if not isinstance(data.excerpts, dict) or not all(isinstance(x, dict) for x in data.decisions_pending):
@@ -362,6 +379,38 @@ NEXT_STEP_RX = re.compile(r"^\s*- \[ \] (.+?)\s*$")
 WAITING_RX = re.compile(r"^\*\*Waiting on you:\*\*\s*(.*?)\s*$")
 
 
+def text_outside(page: Page, heading: str) -> str:
+    """The page's text without the lines of the section under ``heading`` (an author linked in ``## Inputs`` is a source, not a stakeholder)."""
+    idx = page.find_heading(heading)
+    if idx is None:
+        return page.text
+    skip = len(section_lines(page, heading))
+    return "\n".join(page.lines[:idx] + page.lines[idx + 1 + skip:])
+
+
+def unquote_git_path(name: str) -> str:
+    """A path as git prints it with core.quotePath=false: one with a quote, a backslash or a control character comes C-quoted."""
+    if len(name) < 2 or not (name.startswith('"') and name.endswith('"')):
+        return name
+    body, out, i = name[1:-1], bytearray(), 0
+    escapes = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+                continue
+            if re.fullmatch(r"[0-7]{3}", body[i + 1:i + 4]):
+                out.append(int(body[i + 1:i + 4], 8))
+                i += 4
+                continue
+        out += ch.encode()
+        i += 1
+    return out.decode("utf-8", "replace")   # a non-UTF-8 name becomes U+FFFD, never a lone surrogate that cannot be written
+
+
 def collect_projects(cfg: Config, data: WeeklyData) -> tuple[list[Page], dict[str, Page]]:
     pages, _ = collect_pages(cfg)   # its findings (unreadable, duplicate) are lint's, reported once in §9 by lint_vault
     by_name: dict[str, Page] = {}
@@ -376,7 +425,8 @@ def collect_projects(cfg: Config, data: WeeklyData) -> tuple[list[Page], dict[st
             program=parse_link_target(safe_get(page, "program", h)) or None, milestone=safe_get(page, "milestone", h) or "",
             goal=safe_get(page, "goal", h) or "", revive_when=safe_get(page, "revive_when", h) or "",
             status_since=safe_get(page, "status_since", h), repos=safe_list(page, "repos", h), aliases=safe_list(page, "aliases", h),
-            next_step=next_step, waiting=waiting, path=str(page.path.relative_to(cfg.vault)))
+            next_step=next_step, waiting=waiting, path=str(page.path.relative_to(cfg.vault)),
+            state_lines=sum(1 for ln in body if ln.strip()), people=sorted(person_links(text_outside(page, cfg.inputs_heading))))
         if info.type == "project" and info.area and info.area not in cfg.areas:
             data.hygiene.append(f"{page.basename}: area {info.area!r} is not in vocab.areas; listed under unclassified")
         data.projects.append(info)
@@ -429,7 +479,7 @@ def collect_moves_and_inputs(cfg: Config, pages: list[Page], week: Week, data: W
 def git_run(args: list[str], cwd: Path, timeout: int = GIT_TIMEOUT) -> subprocess.CompletedProcess | None:
     try:
         return subprocess.run(["git", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", *args], cwd=str(cwd),
-                              capture_output=True, text=True, env=scrubbed_git_env(), timeout=timeout)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", env=scrubbed_git_env(), timeout=timeout)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return None
 
@@ -440,7 +490,7 @@ def collect_commits(week: Week, data: WeeklyData) -> None:
             repo = resolve_repo(entry)
             if repo is None:
                 continue
-            key = str(repo)
+            key = os.path.realpath(repo)   # one key per directory: a symlinked alias or a trailing slash is the same repo
             data.repo_pages.setdefault(key, [])
             if info.name not in data.repo_pages[key]:
                 data.repo_pages[key].append(info.name)
@@ -464,18 +514,26 @@ def collect_commits(week: Week, data: WeeklyData) -> None:
             data.repo_errors.append(f"{key}: {e}")
             data.commits[key] = []
             continue
-        r = git_run(["log", "--no-merges", "--no-show-signature", f"--after={week.monday.isoformat()}T00:00:00", f"--before={week.sunday.isoformat()}T23:59:59",
-                     "--date=format-local:%Y-%m-%d", "--format=%h%x09%cd%x09%s"], repo)
+        r = git_run(["-c", "core.quotePath=false", "log", "--no-merges", "--no-show-signature", f"--after={week.monday.isoformat()}T00:00:00",
+                     f"--before={week.sunday.isoformat()}T23:59:59", "--date=format-local:%Y-%m-%d", "--format=%x1e%h%x09%cd%x09%s", "--name-only"], repo)
         if r is None or r.returncode != 0:
             data.repo_errors.append(f"{key}: git log failed or did not finish in {GIT_TIMEOUT}s")
             data.commits[key] = []
             continue
-        commits = []
-        for ln in r.stdout.splitlines():
-            parts = ln.split("\t", 2)
-            if len(parts) == 3 and parse_date(parts[1]) is not None and is_in_week(parse_date(parts[1]), week):
-                commits.append(Commit(parts[0], parts[1], parts[2]))
+        commits, dirs, counted = [], set(), False
+        for ln in r.stdout.split("\n"):
+            if ln.startswith("\x1e"):   # a commit header; the sentinel keeps a file named like a header from being read as one
+                parts = ln[1:].split("\t", 2)
+                counted = len(parts) == 3 and parse_date(parts[1]) is not None and is_in_week(parse_date(parts[1]), week)
+                if counted:
+                    commits.append(Commit(parts[0], parts[1], parts[2]))
+            elif counted and ln:
+                top = unicodedata.normalize("NFC", unquote_git_path(ln)).split("/")
+                if len(top) > 1:   # a root file (Makefile, PROJECT.md) names no directory: it is no stream
+                    dirs.add(top[0])
         data.commits[key] = commits
+        if dirs:
+            data.repo_dirs[key] = sorted(dirs)
 
 
 def collect_daily(cfg: Config, week: Week, data: WeeklyData) -> None:
@@ -591,13 +649,16 @@ def collect_tasks(cfg: Config, week: Week, git_dir: Path | None, data: WeeklyDat
     types_of = {p.name: p.type for p in data.projects}
     commit_dates = task_commit_dates(cfg, git_dir, data)
     open_tasks: list[TaskInfo] = []
+    counts: dict[str, int] = {}
     for page in iter_notes(cfg, cfg.triage.tasks_dir, "task", data):
         h = data.hygiene
         status = safe_get(page, "status", h) or "inbox"
+        project = parse_link_target(safe_get(page, "project", h))
+        if status != "dropped" and project:
+            counts[project] = counts.get(project, 0) + 1   # the weight signal counts every task but a dropped one
         if status not in ("inbox", "todo"):
             continue
         rel = str(page.path.relative_to(cfg.vault))
-        project = parse_link_target(safe_get(page, "project", h))
         created = parse_date(safe_get(page, "created", h))
         commit = commit_dates.get(unicodedata.normalize("NFC", rel))
         candidates = [(d, src) for d, src in ((commit, "commit"), (created, "created")) if d is not None]
@@ -623,6 +684,8 @@ def collect_tasks(cfg: Config, week: Week, git_dir: Path | None, data: WeeklyDat
     data.stale_tasks = stale[:cfg.weekly.proposal_cap]
     for project in data.batch_tasks:
         data.batch_tasks[project].sort()
+    for info in data.projects:
+        info.tasks = counts.get(info.name, 0)
 
 
 def collect_lint(cfg: Config, git_dir: Path | None, data: WeeklyData) -> None:
@@ -709,18 +772,38 @@ def collect_excerpts(cfg: Config, pages: list[Page], data: WeeklyData) -> None:
     data.excerpts = ex
 
 
+# The pack fields the narration never reads: the weekly agent strips them (and the queue pack's raw `routed` rows) from the copy it puts in
+# the model's prompt, and keeps them in the pack file that --from-pack renders from. PACK_LIMIT bounds that model-facing copy only.
+MODEL_OMITTED_KEYS = ("signals", "store_window", "routed_rows", "repo_dirs")
+MODEL_OMITTED_QUEUE_KEYS = ("routed",)
+
+
+def model_view(pack: dict) -> dict:
+    """The pack as the narration model sees it: ``MODEL_OMITTED_KEYS`` and the queue's ``MODEL_OMITTED_QUEUE_KEYS`` left out."""
+    view = {k: v for k, v in pack.items() if k not in MODEL_OMITTED_KEYS}
+    if isinstance(view.get("queue"), dict):
+        view["queue"] = {k: v for k, v in view["queue"].items() if k not in MODEL_OMITTED_QUEUE_KEYS}
+    return view
+
+
+def model_pack_bytes(data: WeeklyData) -> int:
+    """The size PACK_LIMIT bounds: the model-facing copy, serialised as ``to_json`` serialises the whole pack."""
+    return len(json.dumps(model_view(asdict(data)), indent=1, ensure_ascii=False, sort_keys=True).encode())
+
+
 def shrink_pack(data: WeeklyData) -> None:
-    """Keep the frozen pack under PACK_LIMIT: excerpts go first (projects, then ideas, then commits), then the commit lists."""
-    if len(data.to_json().encode()) <= PACK_LIMIT:
+    """Keep the model-facing copy of the frozen pack (``model_view``) under PACK_LIMIT: excerpts go first (projects, then ideas, then commits),
+    then the commit lists. The structure signals ride in the pack file whatever their size; the narration never reads them."""
+    if model_pack_bytes(data) <= PACK_LIMIT:
         return
     data.truncated = True
     for key in ("projects", "ideas", "commits"):
         data.excerpts[key] = {}
-        if len(data.to_json().encode()) <= PACK_LIMIT:
+        if model_pack_bytes(data) <= PACK_LIMIT:
             return
     for cap in (REPO_COMMIT_SUBJECTS, 1):   # a page moved through commits stays moved: at least one commit per repo survives
         data.commits = {k: v[:cap] for k, v in data.commits.items()}
-        if len(data.to_json().encode()) <= PACK_LIMIT:
+        if model_pack_bytes(data) <= PACK_LIMIT:
             return
     data.hygiene.append(f"pack still over {PACK_LIMIT} bytes after truncation")
 
@@ -742,10 +825,25 @@ def collect(cfg: Config, week: Week, queue_pack: dict | None, today: str, git_di
     data.queue = queue_pack
     if queue_pack is None:
         data.hygiene.append("queue not read")
+    collect_structure(cfg, week, data)
     collect_excerpts(cfg, pages, data)
     data.proposals = build_proposals(cfg, week, data)
     shrink_pack(data)
     return data
+
+
+def collect_structure(cfg: Config, week: Week, data: WeeklyData) -> None:
+    """This week's structure rows and the stored rows before them, both frozen in the pack. A malformed store is one hygiene
+    line and an empty window; the rows are still collected, and the render leaves the file alone."""
+    type_words = {w for t, ws in cfg.triage.type_aliases.items() for w in (t, *ws)}
+    collect_structure_inputs(cfg, data)
+    data.signals = collect_signals(data, week.iso, type_words)
+    try:
+        weeks, _ = load_store(cfg)
+    except PortfolioError as e:
+        data.hygiene.append(store_note(e))
+        return
+    data.store_window = window_before(weeks, week.iso, max(cfg.structure.weeks, cfg.structure.idle_weeks) - 1)
 
 
 def collect_decisions(cfg: Config, week: Week, data: WeeklyData) -> None:
@@ -1464,6 +1562,8 @@ def run_weekly(cfg: Config, args, today: str, git_dir: Path | None, out) -> int:
         data.proposals = recorded
     marker = marker_in_block or new_marker(week)
     applied, unknown = read_decision_counters(existing) if existing else (0, 0)
+    # the store row rides in the report's change set; a malformed store is a hygiene line in this render, never an abort
+    store_change = plan_store_change(cfg, week.iso, data.signals, data.hygiene)
     text = render_report(cfg, data, model, block, marker, applied, unknown)
     if not args.apply:
         if args.pack_out:
@@ -1488,16 +1588,19 @@ def run_weekly(cfg: Config, args, today: str, git_dir: Path | None, out) -> int:
     already_logged = any(ln.rstrip("\r").startswith(f"- weekly | {format_link(week.file_stem)} |") for ln in daily.text.split("\n"))
     if not already_logged:
         insert_daily_line(daily.text, cfg.daily_notes_heading, daily_line)   # a daily note without the heading refuses here (4), before the mirror is tagged
-    changes = [Change(target, existing, text), Change(daily.path, daily.before, daily.text)]
+    daily_change = Change(daily.path, daily.before, daily.text)
+    changes = [Change(target, existing, text), daily_change]
     if register_change is not None:
         changes.append(register_change)
     changes.append(Change(ledger_path(cfg), ledger_before, dump_ledger(ledger)))
+    if store_change is not None:   # before the report: the row lands exactly when the report does, in one write_changes
+        changes.insert(0, store_change)
     for note_ in register_notes:
         print(f"register: {note_}", file=sys.stderr)
     tag = None
     if git_dir is None:
         if not already_logged:
-            changes[1].after = insert_daily_line(daily.text, cfg.daily_notes_heading, daily_line)
+            daily_change.after = insert_daily_line(daily.text, cfg.daily_notes_heading, daily_line)
         write_changes(changes)
     else:
         with MirrorLock(git_dir):
@@ -1505,7 +1608,7 @@ def run_weekly(cfg: Config, args, today: str, git_dir: Path | None, out) -> int:
             tag = tag_mirror(cfg, "weekly", [c.path for c in changes])
             print(f"restore point: tag {tag} on the mirror", file=sys.stderr)
             if not already_logged:   # the line names the restore point, so it is built after the tag, as run_plan does
-                changes[1].after = insert_daily_line(daily.text, cfg.daily_notes_heading, f"{daily_line} | tag {tag}")
+                daily_change.after = insert_daily_line(daily.text, cfg.daily_notes_heading, f"{daily_line} | tag {tag}")
             write_changes(changes)
     if args.pack_out:   # the mail body and the pack exist only for a report that was written
         Path(args.pack_out).write_text(data.to_json(), encoding="utf-8")
@@ -1559,6 +1662,10 @@ def validate_queue_pack(pack: object) -> dict:
     for key in ("held", "needs_login"):
         if not isinstance(pack.get(key, []), list) or not all(isinstance(x, dict) for x in pack.get(key, [])):
             raise PortfolioError(2, f"queue pack: {key} must be a list of objects")
+    routed = pack.get("routed", [])   # M4 7b': captures routed in the last 7 days, {id, subject, scope, note}; absent in older packs, note optional
+    if not isinstance(routed, list) or not all(isinstance(x, dict) and is_routed_id(x.get("id")) and isinstance(x.get("subject", ""), str)
+                                               and all(isinstance(x.get(k), (str, type(None))) for k in ("scope", "note")) for x in routed):
+        raise PortfolioError(2, "queue pack: routed must be a list of objects with an id (string or integer) and string subject, scope and note")
     for key in ("sender_holds", "replies"):
         if key in pack and (not isinstance(pack[key], int) or isinstance(pack[key], bool)):
             raise PortfolioError(2, f"queue pack: {key} must be an integer")
