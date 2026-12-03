@@ -76,6 +76,8 @@ why_per_week = 3
 excerpt_chars = 600
 body_chars = 3000
 fragment_chars = 1200
+exclude_dirs = []                   # vault-relative folders never read for excerpts; the daily notes, the weekly reports, hidden
+                                    # folders and any note with `private: true` in its frontmatter are always left out
 
 # Optional (M4). The structure review: the signal store (a .json file relative to [weekly].dir) and its thresholds.
 [structure]

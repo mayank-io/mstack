@@ -60,7 +60,8 @@ LESSONS_DEFAULTS = {
     "page_heading": "## Lessons",
     "vault_max": 40,
 }
-IDEAS_DEFAULTS = {"why_per_week": 3, "excerpt_chars": 600, "body_chars": 3000, "fragment_chars": 1200}
+IDEAS_DEFAULTS = {"why_per_week": 3, "excerpt_chars": 600, "body_chars": 3000, "fragment_chars": 1200,
+                  "exclude_dirs": []}   # vault-relative folders no excerpt is ever taken from
 STRUCTURE_RESERVED = {".decisions-ledger.json", "suppressed.json"}   # the weekly dir's other state files: the signal store never takes their name
 STRUCTURE_DEFAULTS = {
     "store": ".structure-signals.json",   # relative, under [weekly].dir
@@ -206,6 +207,7 @@ class IdeasConfig:
     excerpt_chars: int
     body_chars: int
     fragment_chars: int
+    exclude_dirs: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -440,7 +442,11 @@ def load_lessons_section(data: dict) -> LessonsConfig:
 def load_ideas_section(data: dict) -> IdeasConfig:
     """The optional ``[ideas]`` table (M4): how many ideas get a Why drafted a week, and the excerpt and fragment sizes."""
     v = _section(data, "ideas", IDEAS_DEFAULTS)
-    return IdeasConfig(**_positive_ints("ideas", v, tuple(IDEAS_DEFAULTS)))
+    dirs = v["exclude_dirs"]
+    if not isinstance(dirs, list) or not all(isinstance(d, str) and Path(d).parts and not Path(d).is_absolute() and ".." not in Path(d).parts
+                                             and not CONTROL_RX.search(d) for d in dirs):
+        raise PortfolioError(2, f"config ideas.exclude_dirs must be a list of relative paths inside the vault without '..', got {dirs!r}")
+    return IdeasConfig(**_positive_ints("ideas", v, tuple(k for k in IDEAS_DEFAULTS if k != "exclude_dirs")), exclude_dirs=list(dirs))
 
 
 def load_structure_section(data: dict) -> StructureConfig:

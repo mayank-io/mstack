@@ -18,9 +18,14 @@ Subcommands: set-status, set-milestone, set-program, set-area, archive, lint
 generated register page; no tag, since a generated page needs no restore point)
 weekly (renders the week's report from the vault, the repos and an optional
 queue pack; --apply writes it, the daily line, the register and the ledger),
-decisions, and promote-lesson (prints where an approved lesson would land;
+decisions, promote-lesson (prints where an approved lesson would land;
 --apply appends it under the managed heading of its target and sets the
-lesson promoted; only the vault's files get the mirror tag).
+lesson promoted; only the vault's files get the mirror tag), and idea-why
+(--pack-out writes the frozen pack for the ideas whose Why and Why-not are
+drafted this week; --from-pack --model-pack --apply writes the model's two
+slot blocks into each idea note). ``weekly --signals-only --week W`` prints
+week W's structure-signal rows, backfilled from history and git; --apply
+writes them to the store and nothing else.
 The transitions themselves live in ``portfolio_transitions.py`` so other commands
 (the weekly decisions) can run them in-process.
 
@@ -37,7 +42,7 @@ Exit codes
   5  mirror locked by another writer (nothing written)
   6  git failure on the mirror before any write
   7  a file changed between the plan and the write (nothing written, re-run)
-  8  a generated input was refused (weekly model pack, heading check)
+  8  a generated input was refused (weekly or idea model pack, heading check)
   9  unexpected failure
   10 understood but not applied: the target refused it (promote-lesson: a public repo, a dirty file, a changed rule)
 """
@@ -45,8 +50,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import sys
 import traceback
+from dataclasses import asdict
 from pathlib import Path
 
 # Layout: this file is the CLI; portfolio_transitions.py holds the page transitions and the apply flow; portfolio_core.py
@@ -56,15 +63,62 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))   # sibling modules, al
 from portfolio_core import DEFAULT_CONFIG, PortfolioError, load_config, validate_git_dir, write_changes  # noqa: E402
 from portfolio_report import lint_vault, parse_date, plan_register  # noqa: E402
 from portfolio_decisions import run_decisions  # noqa: E402
+from portfolio_ideas import run_idea_why  # noqa: E402
 from portfolio_lessons import run_promote_lesson  # noqa: E402
 from portfolio_transitions import Plan, run_plan, transition, transition_note  # noqa: E402
-from portfolio_weekly import run_weekly  # noqa: E402
+from portfolio_structure import backfill_row  # noqa: E402
+from portfolio_weekly import parse_week, run_weekly  # noqa: E402
+
+SIGNALS_ONLY_EXCLUDES = ("now", "force", "no_model", "model_pack", "queue_pack", "pack_out", "from_pack", "fill_slots", "headline_out")
 
 
 def plan_from_args(cfg, args: argparse.Namespace, today: str) -> Plan:
     """The parsed subcommand as one typed ``transition`` call."""
     return transition(cfg, args.command, args.page, getattr(args, "value", "") or "", args.reason, args.by, today,
                       revive_when=getattr(args, "revive_when", None))
+
+
+def run_signals_only(cfg, args: argparse.Namespace, today: str, git_dir: Path | None) -> int:
+    """``weekly --signals-only --week W [--apply] [--json]``: week W's rows for the structure store, ``backfilled: true``, from
+    history and git (``backfill_row``). Without ``--apply`` the rows are printed and nothing is written. Exit 0 printed or
+    written, 3 when the week already has rows from a render, 2 bad arguments or a week after the current one, 6 when git
+    cannot read a repo. With ``--json`` every outcome, an error included, is one JSON object on stdout."""
+    report: dict = {"week": args.week or "", "apply": bool(args.apply), "backfilled": True}
+
+    def emit(code: int, result: str, reason: str) -> None:
+        if args.json:
+            report.update(result=result, code=code, reason=reason)
+            print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+
+    try:
+        given = [f"--{k.replace('_', '-')}" for k in SIGNALS_ONLY_EXCLUDES if getattr(args, k, None)]
+        if given:
+            raise PortfolioError(2, f"--signals-only writes the signal rows only; it takes no {', '.join(given)}")
+        if not args.week:
+            raise PortfolioError(2, "--signals-only needs --week YYYY-Www")
+        report["week"] = week = parse_week(args.week).iso
+        rows = backfill_row(cfg, week, git_dir, today, apply=args.apply)
+    except PortfolioError as e:
+        emit(e.code, "already so" if e.code == 3 else "error", str(e))
+        raise
+    except OSError as e:
+        emit(4, "error", f"file error: {e}")
+        raise
+    except Exception as e:
+        emit(9, "error", f"unexpected failure: {e}")
+        raise
+    as_dicts = {name: asdict(row) for name, row in sorted(rows.items())}
+    if args.json:
+        report.update(result="applied" if args.apply else "rows", code=0, rows=as_dicts)
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    else:
+        for name, row in as_dicts.items():
+            print(f"{name}\t{json.dumps(row, ensure_ascii=False, sort_keys=True)}")
+    if args.apply:
+        print(f"signals: {len(rows)} backfilled row(s) written for {week}", file=sys.stderr)
+    else:
+        print(f"dry-run: {len(rows)} backfilled row(s) for {week} would be written; re-run with --apply", file=sys.stderr)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -118,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--fill-slots", action="store_true", help="replace the slot blocks of the existing file with --model-pack, nothing else")
     sp.add_argument("--headline-out", help="write the headline, proposals and open items here (the mail body)")
     sp.add_argument("--json", action="store_true", help="print a JSON summary")
+    sp.add_argument("--signals-only", action="store_true", help="with --week: print that week's structure-signal rows (backfilled from history and git); --apply writes them to the store and nothing else")
     sp = sub.add_parser("decisions", help="apply the decisions typed into quiet weekly reports and reply bodies; --mark records route outcomes", parents=[common])
     sp.add_argument("--now", help="the current local time, YYYY-MM-DDTHH:MM (default: now); decides which files are quiet")
     sp.add_argument("--replies", help="JSON file of replies: [{id, body, outbox_id, week}]")
@@ -129,6 +184,13 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--target", default=None, help="project | repo-agents | vault-agents | memory; refused when it differs from the lesson's promote_to")
     sp.add_argument("--by", default="user", help="one of vocab.bys or session:<name>")
     sp.add_argument("--json", action="store_true", help="print the targets, result and reason as JSON (the only stdout)")
+    sp = sub.add_parser("idea-why", help="--pack-out: the frozen pack for this week's idea Why drafts; --from-pack --model-pack [--apply]: write them", parents=[common])
+    sp.add_argument("--pack-out", help="write the idea pack here (exit 3 and no file when nothing is to be drafted)")
+    sp.add_argument("--week", help="with --pack-out: draft for this ISO week (YYYY-Www; default the report week at --now)")
+    sp.add_argument("--now", help="the current local time, YYYY-MM-DDTHH:MM (default: now); decides the report week a pack belongs to")
+    sp.add_argument("--from-pack", help="the idea pack the model answered")
+    sp.add_argument("--model-pack", help="the model's JSON: {\"<idea>\": {\"why\": ..., \"why_not\": ...}}; refused as a whole on any unsafe fragment (exit 8)")
+    sp.add_argument("--json", action="store_true", help="print the outcome as JSON (the only stdout)")
     args = ap.parse_args(argv)
     for key, default in (("config", DEFAULT_CONFIG), ("apply", False), ("today", None)):
         if not hasattr(args, key):
@@ -140,7 +202,11 @@ def main(argv: list[str] | None = None) -> int:
             raise PortfolioError(2, f"--today must be a real date in YYYY-MM-DD form, got {today!r}")
         git_dir = validate_git_dir(cfg) if args.command != "register" else None
         if args.command == "weekly":
+            if args.signals_only:
+                return run_signals_only(cfg, args, today, git_dir)
             return run_weekly(cfg, args, today, git_dir, sys.stdout)
+        if args.command == "idea-why":
+            return run_idea_why(cfg, args, today, git_dir, sys.stdout)
         if args.command == "decisions":
             return run_decisions(cfg, args, today, git_dir, sys.stdout)
         if args.command == "promote-lesson":

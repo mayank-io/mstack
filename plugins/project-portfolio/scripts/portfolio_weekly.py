@@ -173,6 +173,8 @@ class IdeaInfo:
     revive_when: str
     promoted_to: str
     path: str
+    why_drafted: str = ""         # M4 7d1: the date the Why and Why-not slots were written; defaulted so an earlier version 2 pack still loads
+    why_slots: bool = False       # M4 7d1: the note already holds a ``<!-- slot: why`` block (drafted, whatever why_drafted says)
 
 
 @dataclass
@@ -588,21 +590,47 @@ def iter_notes(cfg: Config, rel_dir: str, note_type: str, data: WeeklyData):
         yield page
 
 
+def idea_from_page(cfg: Config, page: Page, hygiene: list[str]) -> IdeaInfo:
+    """An idea note as the report and ``idea-why`` read it; a malformed key is a hygiene line and reads as empty."""
+    h = hygiene
+    status = safe_get(page, "status", h)
+    if not status:
+        status = "inbox"
+        h.append(f"{page.basename}: idea without status, read as inbox")
+    return IdeaInfo(page.basename, status, parse_link_target(safe_get(page, "project", h)), safe_get(page, "created", h),
+                    safe_get(page, "revive_when", h) or "", parse_link_target(safe_get(page, "promoted_to", h)),
+                    str(page.path.relative_to(cfg.vault)), (safe_get(page, "why_drafted", h) or "").strip(),
+                    any(ln.lstrip().startswith("<!-- slot: why") for ln in page.lines[page.fm_end + 1:]))
+
+
+def ideas_to_draft(ideas: list[IdeaInfo], week: Week, per_week: int) -> tuple[list[IdeaInfo], list[IdeaInfo]]:
+    """(the ideas whose Why is drafted this week, the ones that wait): ``exploring`` ideas without ``why_drafted``, oldest
+    ``created`` first, up to ``per_week`` less the ideas already drafted in ``week``."""
+    done = sum(1 for i in ideas if is_in_week(parse_date(i.why_drafted), week))
+    todo = sorted((i for i in ideas if i.status == "exploring" and not i.why_drafted and not i.why_slots), key=lambda i: (parse_date(i.created or "") or dt.date.max, i.name))
+    room = max(per_week - done, 0)
+    return todo[:room], todo[room:]
+
+
+def waiting_line(waiting: list[IdeaInfo]) -> str:
+    n = len(waiting)
+    return f"{n} idea{'' if n == 1 else 's'} wait{'s' if n == 1 else ''} for next week"
+
+
 def collect_ideas(cfg: Config, week: Week, data: WeeklyData) -> None:
     for page in iter_notes(cfg, cfg.triage.ideas_dir, "idea", data):
-        h = data.hygiene
-        status = safe_get(page, "status", h)
-        if not status:
-            status = "inbox"
-            h.append(f"{page.basename}: idea without status, read as inbox")
-        revive = safe_get(page, "revive_when", h) or ""
-        info = IdeaInfo(page.basename, status, parse_link_target(safe_get(page, "project", h)), safe_get(page, "created", h), revive,
-                        parse_link_target(safe_get(page, "promoted_to", h)), str(page.path.relative_to(cfg.vault)))
+        info = idea_from_page(cfg, page, data.hygiene)
         data.ideas.append(info)
-        if status == "parked":
-            d = parse_date(revive)
+        if info.status == "parked":
+            d = parse_date(info.revive_when)
             if d is not None and d <= week.sunday:
-                data.revive_candidates.append(IceboxEntry(page.basename, "parked idea", info.created or "", revive, True))
+                data.revive_candidates.append(IceboxEntry(page.basename, "parked idea", info.created or "", info.revive_when, True))
+    for i in data.ideas:
+        if i.why_slots and not i.why_drafted:
+            data.hygiene.append(f"{i.name}: holds Why and why not slots but no why_drafted; set why_drafted, or remove the slots to draft again")
+    _, waiting = ideas_to_draft(data.ideas, week, cfg.ideas.why_per_week)
+    if waiting:
+        data.hygiene.append(waiting_line(waiting))
 
 
 def lesson_from_page(cfg: Config, page: Page, hygiene: list[str]) -> LessonInfo:
@@ -1206,12 +1234,16 @@ def render_blocked(data: WeeklyData) -> list[str]:
     return out or ["Nothing blocked.", ""]
 
 
+def idea_status_cell(idea: IdeaInfo) -> str:
+    return f"{idea.status}; Why and why not drafted {idea.why_drafted}" if idea.why_drafted else idea.status
+
+
 def render_ideas(data: WeeklyData) -> list[str]:
     out: list[str] = []
     live = [i for i in data.ideas if i.status in ("inbox", "exploring")]
     if live:
         out += ["| Idea | Status | Project | Created |", "|---|---|---|---|"]
-        out += [f"| {format_link(i.name)} | {format_cell(i.status)} | {format_link(i.project) if i.project else '—'} | {format_cell(i.created or '—')} |" for i in sorted(live, key=lambda i: (i.status, i.name))] + [""]
+        out += [f"| {format_link(i.name)} | {format_cell(idea_status_cell(i))} | {format_link(i.project) if i.project else '—'} | {format_cell(i.created or '—')} |" for i in sorted(live, key=lambda i: (i.status, i.name))] + [""]
     else:
         out += ["No ideas in inbox or exploring.", ""]
     revived = [c for c in data.revive_candidates if c.status == "parked idea"]
@@ -1360,11 +1392,65 @@ def render_report(cfg: Config, data: WeeklyData, model: dict | None, decisions_b
 REMOTE_REF_RX = re.compile(r"!?\[[^\]]*\]\s*\(|<[a-z][a-z0-9+.-]*:|\b[a-z][a-z0-9+.-]*://", re.I)   # inline link or image, autolink, bare URL
 
 
-def find_refusal_reasons(fragment: str, recognised: Callable[[str], bool] | None = None) -> list[str]:
-    """Why a model fragment is refused (§5.1); empty when it is acceptable."""
+STRICT_FRAGMENT_LIMIT = 1200   # [ideas].fragment_chars default
+STRICT_TAG_RX = re.compile(r"(?<!\w)#(?=[\w/-]*[^\W\d])")   # a tag after any non-word character, e.g. (#tag): one non-digit anywhere
+BLOCK_ID_RX = re.compile(r"(?:^|\s)\^[A-Za-z0-9-]+\s*$", re.MULTILINE)
+FOOTNOTE_RX = re.compile(r"\[\^[^\]]*\]|\^\[")
+# $x$ math: an unescaped dollar (any even run of backslashes before it), no space inside either dollar, one line break allowed
+INLINE_MATH_RX = re.compile(r"(?:^|[^\\$])(?:\\\\)*\$(?=[^\s$])(?:[^$\n]|\n(?!\s*\n))*?(?<=[^\s$\\])\$(?!\$)")
+LIST_LINE_RX = re.compile(r"^\s*(?:[-*+•]|\d+[.)])(?:\s|$)")
+FENCE_LINE_RX = re.compile(r"^\s*(?:`{3,}|~{3,})")   # matched against every container depth of a line
+INLINE_FIELD_RX = re.compile(r"::")   # a Dataview inline field: `key:: value` on a line, or bracketed anywhere, [key:: v] or (key:: v)
+BIDI_CHARS = set("\u061c\u200e\u200f") | {chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))}
+ZERO_WIDTH_CHARS = set("\u200b\u200c\u200d\u2060\ufeff")
+
+
+def strict_char_reasons(fragment: str) -> set[str]:
+    """Characters strict mode refuses: every control character (``CONTROL_RX``, line and paragraph separators included) but a
+    line feed and a tab, bidi controls, zero-width characters and every other invisible one (Unicode tag characters too)."""
+    why: set[str] = set()
+    for ch in set(fragment):
+        if ch in "\n\t":
+            continue
+        if CONTROL_RX.match(ch):
+            why.add("control character")
+        elif ch in BIDI_CHARS:
+            why.add("bidi control")
+        elif ch in ZERO_WIDTH_CHARS:
+            why.add("zero-width character")
+        elif _is_invisible(ch):
+            why.add("invisible character")
+    return why
+
+
+def find_refusal_reasons(fragment: str, recognised: Callable[[str], bool] | None = None, strict: bool = False,
+                         limit: int | None = None) -> list[str]:
+    """Why a model fragment is refused (§5.1); empty when it is acceptable.
+
+    ``strict`` (an idea's Why and Why-not, M4 7d1) adds: no control, bidi or invisible character, wikilink, tag, block id,
+    footnote, math, backtick, fence line, Dataview inline field or list line (at any blockquote or list depth), and a length
+    limit of ``limit`` (default 1,200) instead of the report's 4,000: the text is prose in a note, never vault syntax.
+    """
     why: list[str] = []
-    if len(fragment) > FRAGMENT_LIMIT:
-        why.append(f"over {FRAGMENT_LIMIT} characters")
+    cap = (limit or STRICT_FRAGMENT_LIMIT) if strict else (limit or FRAGMENT_LIMIT)
+    if len(fragment) > cap:
+        why.append(f"over {cap} characters")
+    if strict:
+        why += strict_char_reasons(fragment)
+        if "[[" in fragment:
+            why.append("wikilink")
+        if STRICT_TAG_RX.search(fragment):
+            why.append("tag")
+        if BLOCK_ID_RX.search(fragment):
+            why.append("block id")
+        if FOOTNOTE_RX.search(fragment):
+            why.append("footnote")
+        if INLINE_MATH_RX.search(fragment):
+            why.append("math")
+        if "`" in fragment:
+            why.append("backtick")
+        if INLINE_FIELD_RX.search(fragment):
+            why.append("inline field")
     if "\r" in fragment:
         why.append("carriage return")
     if "\x00" in fragment:
@@ -1401,6 +1487,10 @@ def find_refusal_reasons(fragment: str, recognised: Callable[[str], bool] | None
                 why.append("checkbox line")
             if recognised is not None and recognised(probe):
                 why.append("a line the decisions grammar recognises")
+            if strict and LIST_LINE_RX.match(probe):
+                why.append("list line")
+            if strict and FENCE_LINE_RX.match(probe):
+                why.append("fence line")   # a fence inside a blockquote or callout still renders, e.g. `> ~~~dataviewjs`
         fence.feed(raw)
     if fence.open:
         why.append("unbalanced fence")

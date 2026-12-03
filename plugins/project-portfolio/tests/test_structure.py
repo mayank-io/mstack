@@ -601,3 +601,87 @@ def test_store_week_keys_and_version_are_strict(tmp_path):
             ps.load_store(c, bad)
         assert e.value.code == 4, bad
     assert ps.load_store(c, '{"version": 1, "weeks": {"2026-W53": {}}}')[0] == {"2026-W53": {}}
+
+
+# ------------------------------------------------------------ weekly --signals-only through the CLI (2)
+def test_signals_only_prints_the_rows_then_writes_them_with_apply(tmp_path):
+    vault, cfg = build(tmp_path)
+    set_week(vault, tmp_path, "2026-W49")
+    c = pc.load_config(cfg)
+    rc, out, err = run(cfg, "--signals-only", "--week", "2026-W48", "--json", today="2026-12-03")
+    assert rc == 0, err
+    dry = json.loads(out)
+    assert (dry["result"], dry["apply"], dry["week"], dry["backfilled"]) == ("rows", False, "2026-W48", True)
+    assert dry["rows"]["Project - Alpha"]["backfilled"] is True and "dry-run" in err
+    assert not ps.store_path(c).exists()                                         # a dry run writes nothing
+    rc, out, err = run(cfg, "--signals-only", "--week", "2026-W48", today="2026-12-03")
+    assert rc == 0 and any(ln.startswith("Project - Alpha\t{") for ln in out.splitlines()) and not ps.store_path(c).exists()
+    rc, out, err = run(cfg, "--signals-only", "--week", "2026-W48", "--apply", "--json", today="2026-12-03")
+    assert rc == 0, err
+    assert json.loads(out)["result"] == "applied" and json.loads(out)["rows"] == dry["rows"]
+    weeks, _ = ps.load_store(c)
+    assert list(weeks) == ["2026-W48"] and all(r.backfilled for r in weeks["2026-W48"].values())
+    assert not (vault / "Notes/Projects/Weekly/Weekly 2026-W48.md").exists()   # the rows only: no report, daily line or ledger
+    assert not list((vault / "Daily Notes").glob("*.md"))
+
+
+def test_signals_only_refusals_print_json_too(tmp_path):
+    vault, cfg = build(tmp_path)
+    rc, out, _ = run(cfg, "--signals-only", "--json", today="2026-12-03")                                 # no --week
+    assert rc == 2 and json.loads(out)["result"] == "error" and "needs --week" in json.loads(out)["reason"]
+    assert run(cfg, "--signals-only", "--week", "2026-W48", "--no-model", today="2026-12-03")[0] == 2     # a render flag
+    rc, _, err = render_week(cfg, vault, tmp_path, "2026-W44", "--apply")
+    assert rc == 0, err
+    rc, out, err = run(cfg, "--signals-only", "--week", "2026-W44", "--json", today="2026-12-03")
+    assert rc == 3 and "has rows from a render" in err and json.loads(out)["result"] == "already so"
+
+
+def add_mirror(tmp_path: Path, vault: Path, cfg: Path) -> Path:
+    gd = tmp_path / "mirror.git"
+    for args in (["init", "-q", "--bare", "-b", "main", str(gd)], ["--git-dir", str(gd), "config", "core.bare", "false"],
+                 ["--git-dir", str(gd), "config", "core.worktree", str(vault)], ["--git-dir", str(gd), "--work-tree", str(vault), "add", "-A"],
+                 ["--git-dir", str(gd), "--work-tree", str(vault), "commit", "-q", "-m", "seed"]):
+        subprocess.run(["git", *args], check=True, env=GIT_ENV, capture_output=True)
+    cfg.write_text(cfg.read_text().replace('git_dir = ""', f'git_dir = "{gd}"'))
+    return gd
+
+
+def test_signals_only_apply_tags_the_mirror_and_a_rerun_changes_nothing(tmp_path):
+    vault, cfg = build(tmp_path)
+    set_week(vault, tmp_path, "2026-W49")
+    gd = add_mirror(tmp_path, vault, cfg)
+    rc, _, err = run(cfg, "--signals-only", "--week", "2026-W48", "--apply", today="2026-12-03")
+    assert rc == 0, err
+    tags = subprocess.run(["git", "--git-dir", str(gd), "tag"], capture_output=True, text=True, env=GIT_ENV, check=True).stdout.split()
+    assert len(tags) == 1 and tags[0].startswith("pre-signals-")
+    store = ps.store_path(pc.load_config(cfg))
+    once = store.read_text()
+    rc, _, err = run(cfg, "--signals-only", "--week", "2026-W48", "--apply", today="2026-12-03")
+    assert rc == 0 and store.read_text() == once, err
+    assert subprocess.run(["git", "--git-dir", str(gd), "tag"], capture_output=True, text=True, env=GIT_ENV, check=True).stdout.split() == tags
+
+
+def test_signals_only_refuses_future_old_and_unreadable_weeks(tmp_path, monkeypatch):
+    _, cfg = build(tmp_path)
+    rc, out, _ = run(cfg, "--signals-only", "--week", "2026-W50", "--json", today="2026-12-03")
+    assert rc == 2 and "after the current week 2026-W49" in json.loads(out)["reason"]
+    c = pc.load_config(cfg)
+    ps.store_path(c).parent.mkdir(parents=True, exist_ok=True)
+    weeks = {w: {} for w in ("2026-W37", "2026-W38", "2026-W39", "2026-W40", "2026-W41", "2026-W42", "2026-W43", "2026-W44", "2026-W45",
+                             "2026-W46", "2026-W47", "2026-W48")}
+    ps.store_path(c).write_text(ps.dump_store({w: {"Project - Alpha": ps.SignalRow.from_json(dict(ZERO, type="project", program="", status="active", milestone=""))}
+                                              for w in weeks}))
+    rc, out, _ = run(cfg, "--signals-only", "--week", "2026-W30", "--json", today="2026-12-03")
+    assert rc == 2 and "older than the 12 weeks" in json.loads(out)["reason"]
+    ps.store_path(c).unlink()
+    repo = next(tmp_path / n for n in SPEC["repos"])
+    repo.rename(tmp_path / "moved-away")
+    rc, out, _ = run(cfg, "--signals-only", "--week", "2026-W48", "--json", today="2026-12-03")
+    assert rc == 6 and "git could not read every repo" in json.loads(out)["reason"]
+
+    def unreadable(*a, **k):
+        raise PermissionError("store dir")
+
+    monkeypatch.setattr(pf, "backfill_row", unreadable)
+    rc, out, _ = run(cfg, "--signals-only", "--week", "2026-W48", "--json", today="2026-12-03")
+    assert rc == 4 and json.loads(out)["result"] == "error" and "file error" in json.loads(out)["reason"]

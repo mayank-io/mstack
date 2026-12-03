@@ -482,14 +482,17 @@ def backfill_milestone(page: Page, heading: str, sunday, today_value: str) -> st
     return pw.split_field(oldest_later.get("from", ""))[1]
 
 
-def backfill_row(cfg: Config, week: str, git_dir: Path | None = None, today: str | None = None) -> dict[str, SignalRow]:
+def backfill_row(cfg: Config, week: str, git_dir: Path | None = None, today: str | None = None, apply: bool = True) -> dict[str, SignalRow]:
     """Write ``week``'s rows with ``backfilled: true`` from history rows and git only: ``moved``, ``milestone_moved``,
     ``milestone`` (see ``backfill_milestone``), ``repo_dirs``, ``commits`` and ``homes`` for that week; ``tasks``,
-    ``state_lines`` and page ``people`` as of today; ``capture_tokens`` empty. Refused with exit 3 when the week has rows
-    from a render, 6 when a repo's git log fails (a count of 0 would be a lie), 4 on a malformed store."""
+    ``state_lines`` and page ``people`` as of today; ``capture_tokens`` empty. ``apply=False`` returns the rows and writes
+    nothing. Refused with exit 2 for a week after the current one (``today``, default the real date), 3 when the week has rows from a render, 6 when a repo's git log fails (a count of 0 would be a lie), 4 on a malformed store."""
     import portfolio_weekly as pw   # the collectors; imported here because portfolio_weekly imports this module
 
     w = pw.parse_week(week)
+    current = pw.week_of(pw.parse_date(today) or dt.date.today())
+    if w.monday > current.monday:
+        raise PortfolioError(2, f"{w.iso} is after the current week {current.iso}; a backfill reads what happened, never a future week")
     weeks, _ = load_store(cfg)
     if any(not r.backfilled for r in weeks.get(w.iso, {}).values()):
         raise PortfolioError(3, f"up to date: {w.iso} has rows from a render; a backfill never replaces them")
@@ -529,6 +532,8 @@ def backfill_row(cfg: Config, week: str, git_dir: Path | None = None, today: str
             tag_mirror(cfg, "signals", [change.path])
         write_changes([change])
 
+    if not apply:
+        return rows
     if git_dir is None:
         write()
     else:
