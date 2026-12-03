@@ -835,9 +835,9 @@ def parse_corrections(text: str, cfg: Config) -> list[Correction]:
             n, mark, rest = int(m.group(1)), m.group(2), m.group(3)
             c = _classify_reply_line(rest, cfg, pages, for_child=True)
             if c.mode == "point":
-                # "2 compare with the deck" and "2. compare …" are remarks on item 2; the whole line rides along in `capture`, so a mail
-                # with no item 2 reads "2 more ideas" as the sentence it then is
-                out.append(Correction("point", rest, child=n, capture={"line": first}) if n >= 1 else Correction("point", first))
+                # a remark keeps its whole line, number included; the number is an address the worker uses only when the mail has
+                # several items and that one exists ("2 compare with the deck"), else the line is a remark on item 1 ("1 thing I disagree with")
+                out.append(Correction("point", first, child=n if n >= 1 else None))
                 continue
             if n < 1:
                 out.append(Correction("error", "there is no child 0"))

@@ -642,10 +642,11 @@ MANY_CORRECTIONS = [
     ("mc8", "compare it with last year", [("point", "compare it with last year", None, None)]),
     ("mc9", "thanks", [("none", "", None, None)]),
     ("mc10", "signed in\n2 drop", [("resume", "signed in", None, None), ("drop", "drop", None, 2)]),
-    ("mc11", "1. compare with the deck", [("point", "compare with the deck", None, 1)]),
-    ("mc12", "2 more ideas tomorrow", [("point", "more ideas tomorrow", None, 2)]),   # the worker reads the whole line when there is no item 2
-    ("mc12b", "2 compare with the deck", [("point", "compare with the deck", None, 2)]),
-    ("mc12c", "2. compare with the deck", [("point", "compare with the deck", None, 2)]),
+    ("mc11", "1. compare with the deck", [("point", "1. compare with the deck", None, 1)]),
+    ("mc12", "2 more ideas tomorrow", [("point", "2 more ideas tomorrow", None, 2)]),   # the worker treats it as a remark on item 1 when there is no item 2
+    ("mc12b", "2 compare with the deck", [("point", "2 compare with the deck", None, 2)]),
+    ("mc12c", "2. compare with the deck", [("point", "2. compare with the deck", None, 2)]),
+    ("mc12d", "1 thing I disagree with: the TAM", [("point", "1 thing I disagree with: the TAM", None, 1)]),
     ("mc13", "beta\n> quoted\nthanks", [("scope", "beta", None, None)]),
     ("mc14", "Idea, beta:", [("error", "empty title", None, None)]),
     ("mc15", "", [("none", "", None, None)]),
@@ -672,7 +673,7 @@ MANY_CORRECTIONS = [
     ("mc29b", "task is done", [("point", "task is done", None, None)]),
     ("mc29c", "Notes are in the doc", [("point", "Notes are in the doc", None, None)]),
     ("mc29d", "Idea looks good, compare with the deck", [("point", "Idea looks good, compare with the deck", None, None)]),
-    ("mc29e", "2 note that it is late", [("point", "note that it is late", None, 2)]),
+    ("mc29e", "2 note that it is late", [("point", "2 note that it is late", None, 2)]),
     ("mc29f", "Idea", [("type", "idea", None, None)]),
     ("mc30", "drop 2, 3", [("drop", "drop", None, 2), ("drop", "drop", None, 3)]),
     ("mc30b", "drop 2 and 3", [("drop", "drop", None, 2), ("drop", "drop", None, 3)]),
@@ -700,7 +701,7 @@ MANY_CORRECTIONS = [
     ("mc39e", "Thanks!\nAlex", [("none", "", None, None)]),
     ("mc40", "Note that the deck slipped. We should tell Alice.", [("point", "Note that the deck slipped. We should tell Alice", None, None)]),
     ("mc40b", "Task is done: check the email", [("point", "Task is done: check the email", None, None)]),
-    ("mc40c", "2 Note that the deck slipped. Tell Alice.", [("point", "Note that the deck slipped. Tell Alice", None, 2)]),
+    ("mc40c", "2 Note that the deck slipped. Tell Alice.", [("point", "2 Note that the deck slipped. Tell Alice", None, 2)]),
     ("mc41", "2 drop 2, 3", [("error", "two child numbers in '2 drop 2, 3'", None, None)]),
     ("mc41b", "2 drop 2", [("drop", "drop", None, 2)]),
     ("mc42", "2 Clip, beta: Post by someone", [("line", "Clip, beta: Post by someone", None, 2)]),
@@ -716,7 +717,7 @@ def test_parse_corrections(cfg, cid, text, expect):
     assert [(c.mode, c.value, c.scope, c.child) for c in got] == expect
     adds = [c for c in got if c.mode == "add"]
     assert all(c.capture["type"] in ("idea", "clip") and c.capture["error"] is None for c in adds)
-    assert all(c.capture is None for c in got if c.mode not in ("add", "point")) and all(c.capture["line"].startswith(str(c.child)) and c.capture["line"].endswith(c.value) for c in got if c.mode == "point" and c.child)
+    assert all(c.capture is None for c in got if c.mode != "add") and all(c.value.startswith(str(c.child)) for c in got if c.mode == "point" and c.child)
 
 
 def test_note_type_routes_to_clippings_and_logs_like_a_clip(cfg):
