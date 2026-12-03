@@ -17,7 +17,7 @@ import re
 import secrets
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable
 
@@ -28,6 +28,7 @@ from portfolio_core import (
     escape_untrusted, heading_level, insert_daily_line, iter_dated_lines, iter_history_rows, parse_date, parse_link_target,
     read_exact, resolve_daily_note_path, run_git, scrubbed_git_env, tag_mirror, verify_unchanged, write_changes,
 )
+from portfolio_lessons import PromotionDiff, key_comment, name_refusal, promotion_diffs, rule8, rule_refusal, target_label
 from portfolio_report import Finding, collect_pages, lint_vault, plan_register, resolve_repo
 from portfolio_structure import (
     SignalRow, check_routed_rows, collect_signals, is_routed_id, collect_structure_inputs, load_store, person_links, plan_store_change, rows_from_json, store_note,
@@ -185,6 +186,7 @@ class LessonInfo:
     project: str
     path: str                     # vault-relative
     moment: str = ""              # M4 7c1; defaulted so a version 2 pack written before 7c1 still loads
+    lands_as: str = ""            # M4 7c2: the first line of the diff for the proposed or approved target, or the refusal; frozen at collect
 
 
 @dataclass
@@ -614,7 +616,41 @@ def lesson_from_page(cfg: Config, page: Page, hygiene: list[str]) -> LessonInfo:
 
 def collect_lessons(cfg: Config, data: WeeklyData) -> None:
     for page in iter_notes(cfg, cfg.triage.lessons_dir, "lesson", data):
-        data.lessons.append(lesson_from_page(cfg, page, data.hygiene))
+        lesson = lesson_from_page(cfg, page, data.hygiene)
+        target = proposed_target(lesson) if lesson.status in ("inbox", "proposed") else lesson.promote_to if lesson.status == "approved" else ""
+        if target:
+            lesson.lands_as = lands_as(cfg, lesson, target)
+        data.lessons.append(lesson)
+
+
+def diff_first_line(d: PromotionDiff) -> str:
+    """The first line of a diff as the user reads it: the bullet without its key comment, or a memory file's first body line."""
+    if d.kind != "memory":
+        return d.line.removesuffix(" " + key_comment(d.key))
+    lines = d.line.split("\n")
+    closing = lines.index("---", 1) if "---" in lines[1:] else 0
+    return next((ln for ln in lines[closing + 1:] if ln.strip()), "")
+
+
+def lands_where(cfg: Config, lesson: LessonInfo, target: str) -> tuple[str, str]:
+    """Where promoting ``lesson`` to ``target`` would write and the first line of its diff: (``under <heading> in <file>``,
+    line), or (``not applied: <refusal>``, ""). Derived from the page as it is now; the apply derives the targets again."""
+    diffs = promotion_diffs(cfg, replace(lesson, promote_to=target))
+    refused = next((d for d in diffs if d.refusal), None)   # one refused target refuses the whole promotion
+    if refused is not None:
+        return f"not applied: {refused.refusal}", ""
+    first = diffs[0]
+    heading = f"under {first.heading} " if first.heading else ""
+    more = f" (and {len(diffs) - 1} more file(s))" if len(diffs) > 1 else ""
+    return f"{heading}in {target_label(first)}{more}", diff_first_line(first)
+
+
+def lands_as(cfg: Config, lesson: LessonInfo, target: str) -> str:
+    """What promoting ``lesson`` to ``target`` would write, as one line of plain text (page links kept): the first line of the
+    diff, its heading and file, or ``not applied: <refusal>``. Shown beside the proposal; the live refusals (visibility,
+    branch, dirty file) are checked at apply only."""
+    where, line = lands_where(cfg, lesson, target)
+    return f"{line} → {where}" if line else where
 
 
 def task_commit_dates(cfg: Config, git_dir: Path | None, data: WeeklyData) -> dict[str, dt.date]:
@@ -919,7 +955,7 @@ def drop_suppressed(cfg: Config, today: str, data: WeeklyData) -> None:
 
 
 # ------------------------------------------------------------- proposals ----
-OUTCOME_MARKER_RX = re.compile(r"\s·\s(?:applied \d{4}-\d{2}-\d{2}|(?:not understood|not applied):.*|duplicate|already so)\s*$")   # a marker is a line's suffix
+OUTCOME_MARKER_RX = re.compile(r"\s·\s(?:applied \d{4}-\d{2}-\d{2}(?:\s·\sready: lesson \[\[[^\]]+\]\] apply [0-9a-f]{8}; lands as: .*)?|(?:not understood|not applied):.*|duplicate|already so)\s*$")   # a marker is a line's suffix; an applied one may carry a detail (a lesson's ready apply line)
 OUTCOME_WORD_RX = re.compile(r"\s·\s(applied|not understood|duplicate|already so|not applied)\b")   # anywhere: a proposal line must not read like one
 UNSAFE_LINE_RX = re.compile(r"<|%%|\$\$")
 
@@ -950,6 +986,27 @@ def format_month(d: str | None) -> str:
     return dd.strftime("%B %Y") if dd else "an unknown date"
 
 
+def proposed_target(lesson: LessonInfo) -> str:
+    """The target an inbox lesson's ``promote to`` proposal names: its own ``promote_to`` when valid, else the project page."""
+    return lesson.promote_to if lesson.promote_to in PROMOTE_TARGETS else "project"
+
+
+def apply_line(lesson: LessonInfo) -> str:
+    """The decision that lands an approved lesson; ``rule8`` names the rule the report showed."""
+    return f"lesson [[{clean_proposal_text(lesson.name)}]] apply {rule8(lesson.rule)}"
+
+
+def can_propose_apply(cfg: Config, lesson: LessonInfo) -> bool:
+    """An approved lesson gets an apply proposal unless the lesson and the config alone refuse it (no valid target, no rule, no
+    project for a page or repo target, no memory_dir), so the proposals stay a function of the pack. A refusal that depends on
+    the vault (no repos, a public repo, a dirty file) is answered at apply as ``not applied``."""
+    if lesson.promote_to not in PROMOTE_TARGETS or name_refusal(lesson.name) or rule_refusal(lesson.rule):
+        return False
+    if lesson.promote_to in ("project", "repo-agents") and not lesson.project:
+        return False
+    return not (lesson.promote_to == "memory" and not cfg.lessons.memory_dir)
+
+
 def build_proposals(cfg: Config, week: Week, data: WeeklyData) -> list[Proposal]:
     """The proposal lines the user ticks. Every page name goes through clean_proposal_text, like every other link in the report;
     a page whose name needs cleaning will not resolve when the line is applied (6c reports it as not understood)."""
@@ -966,8 +1023,9 @@ def build_proposals(cfg: Config, week: Week, data: WeeklyData) -> list[Proposal]
             lines.append(("idea", f"idea [[{clean_proposal_text(idea.name)}]] keep"))
     for lesson in data.lessons:
         if lesson.status == "inbox":
-            target = lesson.promote_to if lesson.promote_to in PROMOTE_TARGETS else "project"
-            lines.append(("lesson", f"lesson [[{clean_proposal_text(lesson.name)}]] promote to {target}"))
+            lines.append(("lesson", f"lesson [[{clean_proposal_text(lesson.name)}]] promote to {proposed_target(lesson)}"))
+        elif lesson.status == "approved" and can_propose_apply(cfg, lesson):
+            lines.append(("lesson", apply_line(lesson)))
     for cand in data.revive_candidates:
         if cand.status == "parked idea":
             lines.append(("idea", f"idea [[{clean_proposal_text(cand.name)}]] keep"))
@@ -1162,12 +1220,25 @@ def render_ideas(data: WeeklyData) -> list[str]:
     return out
 
 
-def render_lessons(data: WeeklyData) -> list[str]:
+def render_lands_as(lesson: LessonInfo) -> str:
+    return escape_cell(escape_text_keeping_links(lesson.lands_as)) if lesson.lands_as else "—"
+
+
+def render_lessons(cfg: Config, data: WeeklyData) -> list[str]:
     inbox = [l for l in data.lessons if l.status in ("inbox", "proposed")]
-    if not inbox:
+    ready = [l for l in data.lessons if l.status == "approved" and can_propose_apply(cfg, l)]   # the rows §10 proposes
+    if not inbox and not ready:
         return ["No lessons waiting.", ""]
-    return ["| Lesson | Status | Rule | Promote to |", "|---|---|---|---|"] + \
-        [f"| {format_link(l.name)} | {format_cell(l.status)} | {format_cell(l.rule)} | {format_cell(l.promote_to or l.project or '—')} |" for l in inbox] + [""]
+    out: list[str] = []
+    if inbox:
+        out += ["| Lesson | Status | Rule | Promote to | Lands as |", "|---|---|---|---|---|"]
+        out += [f"| {format_link(l.name)} | {format_cell(l.status)} | {format_cell(l.rule)} | {format_cell(proposed_target(l))} "
+                f"| {render_lands_as(l)} |" for l in inbox] + [""]
+    if ready:
+        out += ["Ready to land (one `apply` proposal each in §10; its code names the rule shown here):", "",
+                "| Lesson | Target | Lands as |", "|---|---|---|"]
+        out += [f"| {format_link(l.name)} | {format_cell(l.promote_to or '—')} | {render_lands_as(l)} |" for l in ready] + [""]
+    return out
 
 
 def render_next_week(data: WeeklyData) -> list[str]:
@@ -1267,7 +1338,7 @@ def render_report(cfg: Config, data: WeeklyData, model: dict | None, decisions_b
         3: wrap_slot("project_detail", render_moved(data)),
         4: render_blocked(data),
         5: wrap_slot("ideas_proposed", render_ideas(data)),
-        6: render_lessons(data),
+        6: render_lessons(cfg, data),
         7: wrap_slot("next_week", render_next_week(data)),
         8: render_unrouted(data),
         9: render_hygiene(data),
@@ -1547,6 +1618,8 @@ def run_weekly(cfg: Config, args, today: str, git_dir: Path | None, out) -> int:
             print(f"decisions before the report: {len(applied_now.done)} applied, {len(applied_now.unknown)} not understood", file=sys.stderr)
         for note in applied_now.hygiene:
             print(f"decisions: {note}", file=sys.stderr)
+        if applied_now.rolled_back:   # the vault moved under a decision: rendering now would show it undone and propose it again
+            raise PortfolioError(7, f"{len(applied_now.rolled_back)} decision set(s) rolled back because a file changed; nothing rendered, re-run")
     daily = ensure_daily_note(cfg, today) if args.apply else None
     if args.from_pack:
         data = WeeklyData.from_json(read_exact(Path(args.from_pack)))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -14,8 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import portfolio as pf  # noqa: E402
 import portfolio_core as pc  # noqa: E402
 import portfolio_decisions as pd  # noqa: E402
+import portfolio_lessons as pl  # noqa: E402
 import portfolio_weekly as pw  # noqa: E402
-from test_weekly import NOW, TODAY, W49, make_vault, note, project  # noqa: E402
+from test_weekly import NOW, TODAY, W49, git, make_vault, note, project  # noqa: E402
 
 
 def collect(cfg: Path, today: str = TODAY) -> pw.WeeklyData:
@@ -126,7 +128,8 @@ def test_grammar_recognised_lines(tmp_path, line, kind, page, args):
     ("route seventeen to alpha", "route needs"),
     ("move [[Fresh task]] nowhere", "move needs"),
     ("move [[Fresh task]] to [[Nope]]", "page not found"),
-    ("candidate [[Program - Tooling]] yes", "candidate takes only"),
+    ("candidate [[Program - Tooling]] yes", "a split is done by hand with set-program; say no to suppress"),
+    ("candidate [[Program - Tooling]] maybe", "candidate takes only"),
     ("tasks [[Project - Cold]] drop", "tasks needs"),
     ("milestone [[Project - Example]] ship M2", "milestone needs"),
     ("plan [[Project - Example]] no colon", "plan needs"),
@@ -338,8 +341,8 @@ def test_batch_keep_writes_kept_rows_and_is_idempotent_for_the_day(tmp_path, cap
     report2 = report.read_text().replace("tasks [[Project - Cold]] keep · applied 2026-12-06", "tasks [[Project - Cold]] keep")
     report.write_text(report2)
     summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
-    assert summary["applied"] == 0 and summary["skipped"][0]["result"] == "applied"   # d28: the key is in the ledger; the marker is rewritten from it
-    assert "tasks [[Project - Cold]] keep · applied 2026-12-06" in report.read_text()
+    assert summary["applied"] == 1 and summary["skipped"] == []   # d28: the key is in the ledger; the marker is rewritten from it, and reported with the line
+    assert "tasks [[Project - Cold]] keep · applied 2026-12-06" in report.read_text() and "| kept: inbox |" in (vault / "Notes/Projects/Tasks/Cold task.md").read_text()
 
 
 def test_suppress_writes_suppressed_json_and_the_weekly_drops_the_candidate(tmp_path, capsys):   # d15
@@ -712,7 +715,7 @@ def test_crash_inside_ok_resumes_the_remaining_proposals(tmp_path, capsys, monke
     assert "· applied" not in report.read_text() and len(ledger(vault)["keys"]) == 1   # one proposal landed, the line is still open
     monkeypatch.setattr(pd, "write_changes", real)
     summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
-    assert summary["applied"] == 2 and [s["result"] for s in summary["skipped"]] == ["applied"]
+    assert summary["applied"] == 3 and summary["skipped"] == []   # the killed run printed nothing: the whole line is reported now, once
     assert report.read_text().count("ok 1,2,3 · applied 2026-12-06") == 1 and len(ledger(vault)["keys"]) == 3
 
 
@@ -793,11 +796,14 @@ def test_flag_only_rerun_is_already_so(tmp_path, capsys):
     report = render(vault, cfg, capsys)
     add_lines(report, "idea [[New idea]] park until 2027-03-01: quiet", "lesson [[Measure from entry]] promote to repo-agents")
     run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)
-    report.write_text(report.read_text().replace(" · applied 2026-12-06", ""))
+
+    def unmark() -> None:   # the marker and any ready line after it
+        report.write_text(re.sub(r" · applied 2026-12-06[^\n]*", "", report.read_text()))
+    unmark()
     summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
-    assert summary["applied"] == 0 and [s["result"] for s in summary["skipped"]] == ["applied", "applied"]   # the keys are in the ledger
+    assert [d["result"] for d in summary["done"]] == ["applied", "applied"] and summary["skipped"] == []   # from the ledger, reported with the re-marked lines
     (vault / "Notes/Projects/Weekly/.decisions-ledger.json").write_text(json.dumps({**ledger(vault), "keys": {}}))
-    report.write_text(report.read_text().replace(" · applied 2026-12-06", ""))
+    unmark()
     summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
     assert [s["result"] for s in summary["skipped"]] == ["already so", "already so"] and daily(vault).count("[[New idea]]") == 1
 
@@ -944,7 +950,7 @@ def test_keys_without_mark_is_refused(tmp_path, capsys):
     assert rc == 2 and "--keys goes with --mark" in err
 
 
-def test_concurrent_edit_of_the_report_is_exit_7_and_records_nothing(tmp_path, capsys, monkeypatch):
+def test_concurrent_edit_of_the_report_rolls_the_set_back_records_nothing_and_exits_7(tmp_path, capsys, monkeypatch):
     vault, cfg, _ = make_vault(tmp_path, mirror=False)
     report = render(vault, cfg, capsys)
     add_lines(report, "idea [[New idea]] park until 2027-03-01: quiet")
@@ -954,8 +960,14 @@ def test_concurrent_edit_of_the_report_is_exit_7_and_records_nothing(tmp_path, c
         report.write_text(report.read_text() + "\n- another line typed meanwhile\n")
         real(changes)
     monkeypatch.setattr(pd, "verify_unchanged", edit_then_verify)
-    rc, _, err = run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)
-    assert rc == 7 and "· applied" not in report.read_text() and ledger(vault)["keys"] == {} and "\nstatus: inbox\n" in (vault / "Notes/Projects/Ideas/New idea.md").read_text()
+    rc, out, err = run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)
+    assert rc == 7, err
+    assert "· applied" not in report.read_text() and ledger(vault)["keys"] == {} and "\nstatus: inbox\n" in (vault / "Notes/Projects/Ideas/New idea.md").read_text()
+    summary = json.loads(out)
+    assert any("read again on the next run" in h for h in summary["hygiene"]) and summary["rolled_back"][0]["line"] == "idea [[New idea]] park until 2027-03-01: quiet"
+    monkeypatch.setattr(pd, "verify_unchanged", real)
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 0
+    assert report.read_text().count("park until 2027-03-01: quiet · applied 2026-12-06") == 1 and "\nstatus: parked\n" in (vault / "Notes/Projects/Ideas/New idea.md").read_text()
 
 
 def test_weekly_apply_lands_pending_decisions_before_collecting(tmp_path, capsys):
@@ -1011,7 +1023,7 @@ def test_ticked_proposal_marker_is_rewritten_from_the_ledger(tmp_path, capsys): 
     assert "- [x] 1 ·" in text and text.count("· applied 2026-12-06") == 1
     report.write_text(text.replace(" · applied 2026-12-06", ""))
     summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
-    assert summary["applied"] == 0 and summary["skipped"][0]["result"] == "applied" and report.read_text().count("· applied 2026-12-06") == 1
+    assert summary["applied"] == 1 and summary["skipped"] == [] and report.read_text().count("· applied 2026-12-06") == 1
 
 
 def test_crlf_report_keeps_its_line_endings(tmp_path, capsys):
@@ -1278,8 +1290,8 @@ def test_not_applied_code_10_lands_on_the_line_and_the_run_goes_on(tmp_path, mon
         raise pc.PortfolioError(10, "project has no repos")
     monkeypatch.setattr(pd, "plan_decision", refuse)
     d = pd.Decision("note", "Some lesson", {}, "lesson [[Some lesson]] apply 71015efb", "k1", pd.Source("file", "Weekly", None, None, 0), 0)
-    changes, result, detail = pd.materialise(c, d, TODAY, "user", {"keys": {}}, pc.NoteIndex.build(c, pc.note_dirs_for(c, pc.NOTE_TYPES)))
-    assert (changes, result, detail) == ([], pd.RESULT_NOT_APPLIED, "project has no repos")
+    changes, result, detail, extra = pd.materialise(c, d, TODAY, "user", {"keys": {}}, pc.NoteIndex.build(c, pc.note_dirs_for(c, pc.NOTE_TYPES)))
+    assert (changes, result, detail, extra) == ([], pd.RESULT_NOT_APPLIED, "project has no repos", {})
     monkeypatch.setattr(pd, "plan_decision", lambda *a, **k: (_ for _ in ()).throw(pc.PortfolioError(4, "vault")))
     with pytest.raises(pc.PortfolioError):   # the vault's fault is still raised, never recorded against the line
         pd.materialise(c, d, TODAY, "user", {"keys": {}}, pc.NoteIndex.build(c, pc.note_dirs_for(c, pc.NOTE_TYPES)))
@@ -1346,3 +1358,445 @@ def test_not_applied_dry_run_writes_nothing_and_the_daily_line_grows_in_place(tm
     d = daily(vault)
     assert "- weekly | decisions | 1 applied, 0 not understood, 1 not applied | [[Weekly 2026-W49]]" in d
     assert d.count("- weekly | decisions |") == 1   # the old shape was replaced, not added to
+
+
+# ------------------------------------------------------------ lesson apply (7c2): the §4.3 rows, the ack, the apply
+RULE = "Measure from entry"
+
+
+def add_lesson(vault: Path, name: str = "Approved lesson", rule: str = RULE, status: str = "approved", promote_to: str = "project",
+               project: str = "Project - Example") -> Path:
+    path = vault / "Notes/Projects/Lessons" / f"{name}.md"
+    path.write_text(note("lesson", name, status, project, "2026-11-30", rule=rule, promote_to=promote_to))
+    return path
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("lesson [[Approved lesson]] apply {h}", ("promote", "Approved lesson", {"rule8": "{h}"})),
+    ("lesson Approved lesson apply {h}", ("promote", "Approved lesson", {"rule8": "{h}"})),   # the decoy note "Approved lesson apply" cannot win
+    ("lesson [[Approved lesson]] apply {H}", ("promote", "Approved lesson", {"rule8": "{h}"})),
+    ("lesson [[Approved lesson]] drop: superseded", ("note", "Approved lesson", {"status": "dropped", "reason": "superseded"})),
+    ("candidate [[Program - Tooling]] no", ("suppress", "Program - Tooling", {})),
+    ("lesson [[Approved lesson]] apply", "apply needs the 8-character code shown in the report"),
+    ("lesson [[Approved lesson]] apply 7101", "apply needs the 8-character code shown in the report"),
+    ("lesson [[Approved lesson]] apply {h}: now", "apply needs the 8-character code shown in the report"),
+    ("lesson [[Approved lesson]] apply to repo-agents", "the target was chosen with promote to"),
+    ("candidate [[Project - Example]] yes", "a split is done by hand with set-program; say no to suppress"),
+    ("idea [[Exploring idea]] why", "Why and why not are drafted by the weekly for exploring ideas"),
+])
+def test_grammar_rows_of_the_lesson_apply_table(tmp_path, line, expected):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    add_lesson(vault)
+    add_lesson(vault, "Approved lesson apply", rule="a decoy")
+    h = pd.rule8(RULE)
+    r = parse(cfg, line.format(h=h, H=h.upper()))
+    if isinstance(expected, str):
+        assert isinstance(r, pd.UnparsedLine) and r.message == expected, r
+    else:
+        kind, page, args = expected
+        assert isinstance(r, pd.Decision), r
+        assert (r.kind, r.page, r.args) == (kind, page, {k: v.format(h=h) for k, v in args.items()})
+
+
+def test_apply_lands_the_lesson_marks_the_line_and_a_second_apply_is_already_so(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    add_lesson(vault)
+    report = render(vault, cfg, capsys)
+    h = pd.rule8(RULE)
+    n = next(int(k) for k, p in ledger(vault)["proposals"]["2026-W49"].items() if p["line"] == f"lesson [[Approved lesson]] apply {h}")
+    add_lines(report, tick=(n,))
+    rc, _, err = run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)
+    assert rc == 0, err
+    page_text = (vault / "Notes/Projects/Project - Example.md").read_text()
+    key = pl.promotion_key("Approved lesson", vault / "Notes/Projects/Project - Example.md", vault)
+    assert f"## Lessons\n\n- {RULE} <!-- lesson: {key} -->\n\n## Status history" in page_text
+    lesson = pc.Page.read(vault / "Notes/Projects/Lessons/Approved lesson.md")
+    assert lesson.get("status") == "promoted" and lesson.get("promoted_to") == "[[Project - Example]]"
+    assert f"- [x] {n} · lesson [[Approved lesson]] apply {h} · applied 2026-12-06" in report.read_text()
+    assert "lesson promoted → project" in daily(vault)
+    add_lines(report, f"lesson Approved lesson apply {h}")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert [s["result"] for s in summary["skipped"]] == ["already so"] and (vault / "Notes/Projects/Project - Example.md").read_text() == page_text
+
+
+def test_an_edited_rule_is_refused_final_for_the_week_and_proposed_again(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    path = add_lesson(vault)
+    report = render(vault, cfg, capsys)
+    h = pd.rule8(RULE)
+    path.write_text(path.read_text().replace(f'rule: "{RULE}"', 'rule: "Measure from entry into the state"'))
+    add_lines(report, f"lesson [[Approved lesson]] apply {h}")
+    rc, out, err = run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)
+    assert rc == 0, err
+    assert f"apply {h} · not applied: rule changed since the diff" in report.read_text()
+    assert pc.Page.read(path).get("status") == "approved" and "## Lessons" not in (vault / "Notes/Projects/Project - Example.md").read_text()
+    assert json.loads(out)["not_applied"][0]["detail"] == "rule changed since the diff"
+    again = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert again["applied"] == 0 and again["not_applied_count"] == 0   # final for the week
+    lines = {p.line for p in collect(cfg).proposals}
+    assert f"lesson [[Approved lesson]] apply {pd.rule8('Measure from entry into the state')}" in lines and f"lesson [[Approved lesson]] apply {h}" not in lines
+
+
+def test_two_apply_lines_and_a_plan_on_one_page_all_land_in_one_run(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    add_lesson(vault)
+    add_lesson(vault, "Second lesson", rule="Name the file before the write")
+    report = render(vault, cfg, capsys)
+    add_lines(report, f"lesson [[Approved lesson]] apply {pd.rule8(RULE)}", "plan [[Project - Example]]: land the lessons",
+              f"lesson [[Second lesson]] apply {pd.rule8('Name the file before the write')}")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert summary["applied"] == 3 and summary["not_applied_count"] == 0, summary
+    text = (vault / "Notes/Projects/Project - Example.md").read_text()
+    section = text.split("## Lessons\n", 1)[1].split("\n## ", 1)[0]
+    assert text.count("## Lessons\n") == 1 and section.index(RULE) < section.index("Name the file before the write")
+    assert "land the lessons" in text
+
+
+def test_a_refused_live_check_is_not_applied_and_final_for_the_week(tmp_path, capsys):
+    vault, cfg, repo = make_vault(tmp_path, mirror=False)   # the repo has no PROJECT.md: its visibility is unknown
+    add_lesson(vault, "Measure from entry", rule="Measure age from entry into the state", promote_to="repo-agents")
+    report = render(vault, cfg, capsys)
+    add_lines(report, f"lesson [[Measure from entry]] apply {pd.rule8('Measure age from entry into the state')}")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert summary["not_applied_count"] == 1 and summary["not_applied"][0]["detail"].startswith("public repo or visibility unknown")
+    assert "· not applied: public repo or visibility unknown" in report.read_text() and not (repo / "AGENTS.md").exists()
+    assert ledger(vault)["keys"][summary["not_applied"][0]["key"]]["result"] == "not applied"
+    again = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert again["not_applied_count"] == 0 and again["applied"] == 0
+
+
+def test_an_applied_promote_to_carries_the_ready_apply_line_which_lands_in_the_same_week(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "lesson [[Measure from entry]] promote to project")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    h = pd.rule8("Measure age from entry into the state")
+    ready = f"ready: lesson [[Measure from entry]] apply {h}; lands as: under ## Lessons in [[Project - Example]]: - Measure age from entry into the state"
+    assert summary["done"][0]["detail"] == ready
+    marked = next(ln for ln in report.read_text().split("\n") if ln.startswith("- lesson [[Measure from entry]] promote to project"))
+    assert marked.startswith(f"- lesson [[Measure from entry]] promote to project · applied 2026-12-06 · ready: lesson [[Measure from entry]] apply {h}; lands as: ")
+    assert pw.OUTCOME_MARKER_RX.search(marked)   # read as marked: never parsed again
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 3
+    add_lines(report, f"lesson [[Measure from entry]] apply {h}")
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 0
+    assert "- Measure age from entry into the state <!-- lesson: " in (vault / "Notes/Projects/Project - Example.md").read_text()
+
+
+def test_ok_keeps_the_ready_line_of_its_promote_proposal(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "ok 1,5")   # 1 keeps an idea, 5 promotes the lesson to repo-agents
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 0
+    marked = next(ln for ln in report.read_text().split("\n") if ln.startswith("- ok 1,5"))
+    assert marked.startswith("- ok 1,5 · applied 2026-12-06 · ready: lesson [[Measure from entry]] apply ")
+
+
+# ------------------------------------------------------------ a set refused with 7 is rolled back and retried (§6)
+def fail_once(monkeypatch, when) -> dict:
+    """``write_changes`` raises 7 the first time ``when(changes, call number)`` holds, as a file changed under the set would."""
+    real, state = pd.write_changes, {"calls": 0, "failed": 0}
+
+    def write(changes):
+        state["calls"] += 1
+        if not state["failed"] and when(changes, state["calls"]):
+            state["failed"] += 1
+            raise pc.PortfolioError(7, "a file changed since the plan was made; nothing written, re-run")
+        real(changes)
+    monkeypatch.setattr(pd, "write_changes", write)
+    return state
+
+
+def test_set_two_of_three_hits_7_and_sets_one_and_three_land(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "idea [[New idea]] park until 2027-03-01: quiet", "task [[Fresh task]] done", "plan [[Project - Example]]: next step")
+    state = fail_once(monkeypatch, lambda changes, _: any(c.path.name == "Fresh task.md" for c in changes))
+    rc, _, err = run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)
+    assert rc == 7 and state["failed"] == 1, err   # sets one and three landed first
+    text = report.read_text()
+    assert "quiet · applied 2026-12-06" in text and "next step · applied 2026-12-06" in text and "\n- task [[Fresh task]] done\n" in text
+    assert sorted(e["line"] for e in ledger(vault)["keys"].values()) == ["idea [[New idea]] park until 2027-03-01: quiet", "plan [[Project - Example]]: next step"]
+    assert "\nstatus: todo\n" in (vault / "Notes/Projects/Tasks/Fresh task.md").read_text()
+    assert "- weekly | decisions | 2 applied, 0 not understood | [[Weekly 2026-W49]]" in daily(vault)
+    monkeypatch.undo()
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 0
+    assert "- task [[Fresh task]] done · applied 2026-12-06" in report.read_text() and "\nstatus: done\n" in (vault / "Notes/Projects/Tasks/Fresh task.md").read_text()
+    assert "- weekly | decisions | 3 applied, 0 not understood | [[Weekly 2026-W49]]" in daily(vault)
+
+
+def test_ok_with_its_second_decision_hitting_7_is_marked_once_next_hour(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "ok 1,3,4")
+    fail_once(monkeypatch, lambda _, n: n == 2)
+    rc, out, _ = run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)
+    first = json.loads(out)
+    assert rc == 7 and "\n- ok 1,3,4\n" in report.read_text()   # sets 1 and 3 landed, the line waits for set 2
+    assert len(ledger(vault)["keys"]) == 2 and "\nstatus: parked\n" not in (vault / "Notes/Projects/Ideas/Old idea.md").read_text()
+    monkeypatch.undo()
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert summary["applied"] == 3 and summary["skipped"] == []
+    acks = [e["key"] for run_ in (first, summary) for bucket in ("done", "unknown", "not_applied", "routes", "skipped") for e in run_[bucket]]
+    assert len(acks) == 3 and len(set(acks)) == 3   # each decision of the line acknowledged once across both runs, all in the second
+    assert not any(first[b] for b in ("done", "unknown", "not_applied", "routes", "skipped"))
+    assert report.read_text().count("- ok 1,3,4 · applied 2026-12-06") == 1 and "\nstatus: parked\n" in (vault / "Notes/Projects/Ideas/Old idea.md").read_text()
+
+
+def test_a_reply_line_hitting_7_leaves_no_journal_entry_and_is_retried(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    render(vault, cfg, capsys)
+    replies = tmp_path / "replies.json"
+    replies.write_text(json.dumps([{"id": "r1", "body": "task [[Fresh task]] done", "outbox_id": 5, "week": "2026-W49"}]))
+    fail_once(monkeypatch, lambda changes, _: any(c.path.name == "Fresh task.md" for c in changes))
+    assert run(cfg, "decisions", "--now", LATER, "--apply", "--replies", str(replies), capsys=capsys)[0] == 7
+    led = ledger(vault)
+    assert "r1" not in led.get("replies", {}) and led["keys"] == {}
+    monkeypatch.undo()
+    assert run(cfg, "decisions", "--now", LATER, "--apply", "--replies", str(replies), capsys=capsys)[0] == 0
+    assert ledger(vault)["replies"]["r1"]["applied"] == 1 and "\nstatus: done\n" in (vault / "Notes/Projects/Tasks/Fresh task.md").read_text()
+
+
+def test_a_reply_with_one_applied_and_one_rolled_back_line_exits_7_and_the_second_run_finishes_it(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    render(vault, cfg, capsys)
+    replies = tmp_path / "replies.json"
+    replies.write_text(json.dumps([{"id": "r1", "body": "idea [[New idea]] park until 2027-03-01: quiet\ntask [[Fresh task]] done", "outbox_id": 5, "week": "2026-W49"}]))
+    fail_once(monkeypatch, lambda changes, _: any(c.path.name == "Fresh task.md" for c in changes))
+    rc, out, _ = run(cfg, "decisions", "--now", LATER, "--apply", "--replies", str(replies), "--json", capsys=capsys)
+    summary = json.loads(out)
+    assert rc == 7 and [e["line"] for e in summary["done"]] == ["idea [[New idea]] park until 2027-03-01: quiet"]
+    led = ledger(vault)
+    assert [e["line"] for e in led["keys"].values()] == ["idea [[New idea]] park until 2027-03-01: quiet"] and "r1" not in led.get("replies", {})
+    monkeypatch.undo()
+    rc, out, _ = run(cfg, "decisions", "--now", LATER, "--apply", "--replies", str(replies), "--json", capsys=capsys)
+    again = json.loads(out)
+    assert rc == 0 and [e["line"] for e in again["done"]] == ["task [[Fresh task]] done"] and [s["result"] for s in again["skipped"]] == ["applied"]
+    assert ledger(vault)["replies"]["r1"] == {"processed_on": TODAY, "applied": 2, "not_understood": 0}
+    assert (vault / "Notes/Projects/Ideas/New idea.md").read_text().count("| parked |") <= 1 and "\nstatus: done\n" in (vault / "Notes/Projects/Tasks/Fresh task.md").read_text()
+
+
+def test_the_summary_line_is_rewritten_when_the_set_that_carried_it_is_rolled_back(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "idea [[New idea]] park until 2027-03-01: quiet", "task [[Fresh task]] done")   # the last set carries the summary
+    fail_once(monkeypatch, lambda changes, _: any(c.path.name == "Fresh task.md" for c in changes))
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 7
+    assert daily(vault).count("- weekly | decisions | 1 applied, 0 not understood | [[Weekly 2026-W49]]") == 1
+    monkeypatch.undo()
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 0
+    d = daily(vault)
+    assert d.count("- weekly | decisions |") == 1 and "- weekly | decisions | 2 applied, 0 not understood | [[Weekly 2026-W49]]" in d
+
+
+def test_the_ledger_entry_of_an_apply_names_its_targets(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    add_lesson(vault)
+    report = render(vault, cfg, capsys)
+    add_lines(report, f"lesson [[Approved lesson]] apply {pd.rule8(RULE)}")
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 0
+    [entry] = [e for e in ledger(vault)["keys"].values() if e["line"].startswith("lesson [[Approved lesson]] apply")]
+    assert entry["targets"] == [str(vault / "Notes/Projects/Project - Example.md")] and "undo" not in entry and entry["result"] == "applied"
+    c = pc.load_config(cfg)
+    idea = pd.Decision("note", "New idea", {"status": "dropped", "reason": "x"}, "idea [[New idea]] drop: x", "k", pd.Source("file", "W", None, None, 0), 0)
+    assert pd.materialise(c, idea, TODAY, "user via weekly", {"keys": {}}, pc.NoteIndex.build(c, pc.note_dirs_for(c, pc.NOTE_TYPES)))[3] == {}
+
+
+def test_the_ledger_entry_of_a_memory_apply_carries_its_undo_copy(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    memory, undo = tmp_path / "memory", tmp_path / "undo"
+    memory.mkdir()
+    (memory / "MEMORY.md").write_text("- [x](x.md) — an older line\n")
+    cfg.write_text(cfg.read_text() + f'[lessons]\nmemory_dir = "{memory}"\nundo_dir = "{undo}"\n')
+    add_lesson(vault, promote_to="memory")
+    report = render(vault, cfg, capsys)
+    add_lines(report, f"lesson [[Approved lesson]] apply {pd.rule8(RULE)}")
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 0
+    [entry] = [e for e in ledger(vault)["keys"].values() if e["line"].startswith("lesson [[Approved lesson]] apply")]
+    target = str(memory / "lesson-approved-lesson.md")
+    assert entry["targets"] == [target] and entry["undo"] == {target: str(undo / pl.promotion_key("Approved lesson", Path(target), vault))}
+    assert (Path(entry["undo"][target]) / "MEMORY.md").read_text() == "- [x](x.md) — an older line\n"
+
+
+@pytest.mark.parametrize("suffix,marked", [
+    (" · applied 2026-12-06", True),
+    (" · applied 2026-12-06 · ready: lesson [[Approved lesson]] apply 72a93eee; lands as: under ## Lessons in [[Project - Example]]: - x", True),
+    (" · applied 2026-12-06 · then ship", False),
+    (" · applied 2026-12-06 · ready: lesson [[Approved lesson]] apply later; lands as: x", False),
+])
+def test_only_the_exact_ready_shape_extends_an_applied_marker(suffix, marked):
+    assert bool(pw.OUTCOME_MARKER_RX.search("- lesson [[Approved lesson]] promote to project" + suffix)) is marked
+
+
+def test_a_line_typed_after_an_applied_date_is_read_again(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "idea [[New idea]] park until 2027-03-01: quiet · applied 2026-12-06 · then ship")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert len(summary["done"]) + len(summary["unknown"]) == 1   # not skipped as settled
+
+
+def test_the_ack_of_a_long_rule_keeps_where_it_lands_and_cuts_only_the_rule(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    rule = "Read the page before writing it " + "and check the heading again " * 4 + "see [[Project - Example]] for the reason, then write once."
+    add_lesson(vault, status="inbox", rule=rule)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "lesson [[Approved lesson]] promote to project")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    detail = summary["done"][0]["detail"]
+    head = f"ready: lesson [[Approved lesson]] apply {pd.rule8(rule)}; lands as: under ## Lessons in [[Project - Example]]: - Read the page"
+    assert detail.startswith(head) and detail.endswith("…") and len(detail) <= pd.ECHO_LIMIT
+    assert detail.count("[[") == detail.count("]]")   # the cut never leaves a link open
+    marked = next(ln for ln in report.read_text().split("\n") if ln.startswith("- lesson [[Approved lesson]] promote to project"))
+    assert pw.OUTCOME_MARKER_RX.search(marked) and marked.count("[[") == marked.count("]]")
+    assert pd.clip_rule("ab [[Project - Example]] cd", 10) == "ab…" and pd.clip_rule("short", 10) == "short"
+
+
+def test_a_malformed_lesson_key_on_apply_is_not_applied(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    path = add_lesson(vault)
+    report = render(vault, cfg, capsys)
+    path.write_text(path.read_text().replace("created: 2026-11-30\n", "created: 2026-11-30\nmoment:\n  - a\n  - b\n"))
+    add_lines(report, f"lesson [[Approved lesson]] apply {pd.rule8(RULE)}")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert summary["not_applied_count"] == 1 and "moment" in summary["not_applied"][0]["detail"], summary
+
+
+# ------------------------------------------------------------ a line is acknowledged once, with what earlier runs settled
+def test_a_rolled_back_ok_line_whose_retry_is_already_so_reports_its_landed_decision_as_done(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "ok 1,8")   # 1 keeps New idea, 8 drops Touched task
+    fail_once(monkeypatch, lambda changes, _: any(c.path.name == "Touched task.md" for c in changes))
+    first = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert first["done"] == [] and first["skipped"] == []
+    monkeypatch.undo()
+    task = vault / "Notes/Projects/Tasks/Touched task.md"
+    task.write_text(task.read_text().replace("\nstatus: todo\n", "\nstatus: dropped\n"))   # the user dropped it meanwhile
+    second = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert [(e["line"], e["result"]) for e in second["done"]] == [("idea [[New idea]] keep", "applied")]
+    assert [e["result"] for e in second["skipped"]] == ["already so"] and all(e["source"] == "file:Weekly 2026-W49" for e in second["done"] + second["skipped"])
+    assert "- ok 1,8 · applied 2026-12-06" in report.read_text()
+
+
+def test_a_healed_apply_is_reported_as_done(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    add_lesson(vault)
+    page = vault / "Notes/Projects/Project - Example.md"
+    key = pl.promotion_key("Approved lesson", page, vault)
+    page.write_text(page.read_text().replace("## Status history", f"## Lessons\n\n- {RULE} <!-- lesson: {key} -->\n\n## Status history", 1))
+    before = page.read_text()
+    report = render(vault, cfg, capsys)
+    add_lines(report, f"lesson [[Approved lesson]] apply {pd.rule8(RULE)}")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert [e["result"] for e in summary["done"]] == ["already so"] and summary["skipped"] == []
+    assert page.read_text() == before and pc.Page.read(vault / "Notes/Projects/Lessons/Approved lesson.md").get("status") == "promoted"
+    assert "apply " + pd.rule8(RULE) + " · already so" in report.read_text()
+
+
+def test_an_apply_on_a_lesson_not_approved_is_not_applied(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    add_lesson(vault, status="inbox")
+    report = render(vault, cfg, capsys)
+    add_lines(report, f"lesson [[Approved lesson]] apply {pd.rule8(RULE)}")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert summary["not_applied"][0]["detail"] == "lesson is inbox" and "## Lessons" not in (vault / "Notes/Projects/Project - Example.md").read_text()
+
+
+def test_vault_agents_and_repo_agents_applies_land(tmp_path, capsys):
+    vault, cfg, repo = make_vault(tmp_path, mirror=False)
+    (vault / "AGENTS.md").write_text("# Agents\n\nWords.\n")
+    (repo / "PROJECT.md").write_text('---\nname: repo\nvisibility: private\nvault_pages:\n  - "[[Project - Example]]"\n---\n\n# repo\n')
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "contract")
+    add_lesson(vault, "Vault lesson", rule="Keep the vault tidy", promote_to="vault-agents")
+    add_lesson(vault, "Repo lesson", rule="Keep the repo tidy", promote_to="repo-agents")
+    report = render(vault, cfg, capsys)
+    add_lines(report, f"lesson [[Vault lesson]] apply {pd.rule8('Keep the vault tidy')}", f"lesson [[Repo lesson]] apply {pd.rule8('Keep the repo tidy')}")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert len(summary["done"]) == 2 and summary["not_applied"] == [], summary
+    assert "### Lessons from the portfolio\n\n- Keep the vault tidy <!-- lesson: " in (vault / "AGENTS.md").read_text()
+    assert "## Lessons from the portfolio\n\n- Keep the repo tidy <!-- lesson: " in (repo.resolve() / "AGENTS.md").read_text()
+
+
+def test_promote_to_and_apply_in_one_run_land_and_the_tag_covers_their_vault_targets(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path)
+    add_lesson(vault, status="inbox")
+    report = render(vault, cfg, capsys)
+    add_lines(report, "lesson [[Approved lesson]] promote to project", f"lesson [[Approved lesson]] apply {pd.rule8(RULE)}")
+    summary = json.loads(run(cfg, "decisions", "--now", LATER, "--apply", "--json", capsys=capsys)[1])
+    assert len(summary["done"]) == 2, summary
+    assert str(vault / "Notes/Projects/Project - Example.md") in summary["touched"] and str(vault / "AGENTS.md") in summary["touched"]
+    assert f"- {RULE} <!-- lesson: " in (vault / "Notes/Projects/Project - Example.md").read_text()
+
+
+def test_ok_with_two_promote_proposals_keeps_both_ready_lines_without_an_open_link(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    long = "Write the page once and read it again before the next write " * 3
+    add_lesson(vault, "A lesson with a long enough name to fill the marker", rule=long.strip(), status="inbox")
+    report = render(vault, cfg, capsys)
+    nums = [k for k, p in ledger(vault)["proposals"]["2026-W49"].items() if " promote to " in p["line"]]
+    add_lines(report, "ok " + ",".join(nums))
+    assert run(cfg, "decisions", "--now", LATER, "--apply", capsys=capsys)[0] == 0
+    marked = next(ln for ln in report.read_text().split("\n") if ln.startswith("- ok "))
+    assert pw.OUTCOME_MARKER_RX.search(marked) and marked.count("ready: lesson [[") >= 1
+    assert marked.count("&#91;") == 0 and marked.count("[[") == marked.count("]]")   # never cut inside a link
+
+
+# ------------------------------------------------------------ exit 7 on the reply writes and before a render
+def test_a_reply_route_whose_ledger_write_hits_7_is_rolled_back_with_json_and_exit_7(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    render(vault, cfg, capsys)
+    replies = tmp_path / "replies.json"
+    replies.write_text(json.dumps([{"id": "r1", "body": "route 17 to alpha", "outbox_id": 5, "week": "2026-W49"}]))
+    fail_once(monkeypatch, lambda changes, _: len(changes) == 1 and changes[0].path.name == ".decisions-ledger.json")
+    rc, out, _ = run(cfg, "decisions", "--now", LATER, "--apply", "--replies", str(replies), "--json", capsys=capsys)
+    summary = json.loads(out)
+    assert rc == 7 and summary["routes"] == [] and summary["rolled_back"][0]["source"] == "reply:r1"
+    assert ledger(vault)["keys"] == {} and "r1" not in ledger(vault).get("replies", {})
+    monkeypatch.undo()
+    rc, out, _ = run(cfg, "decisions", "--now", LATER, "--apply", "--replies", str(replies), "--json", capsys=capsys)
+    assert rc == 0 and [r["item"] for r in json.loads(out)["routes"]] == [17]
+
+
+def test_a_journal_write_that_hits_7_keeps_the_applied_lines_and_exits_7(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "idea [[New idea]] park until 2027-03-01: quiet")
+    replies = tmp_path / "replies.json"
+    replies.write_text(json.dumps([{"id": "r1", "body": "task [[Fresh task]] done", "outbox_id": 5, "week": "2026-W49"}]))
+    fail_once(monkeypatch, lambda changes, _: len(changes) == 1 and '"replies"' in changes[0].after)
+    rc, out, _ = run(cfg, "decisions", "--now", LATER, "--apply", "--replies", str(replies), "--json", capsys=capsys)
+    summary = json.loads(out)
+    assert rc == 7 and sorted(e["source"] for e in summary["done"]) == ["file:Weekly 2026-W49", "reply:r1"]
+    assert summary["rolled_back"] == [{"source": "reply:r1", "line_no": 0, "line": "", "key": ""}] and "r1" not in ledger(vault).get("replies", {})
+    assert "quiet · applied 2026-12-06" in report.read_text()
+    monkeypatch.undo()
+    rc, out, _ = run(cfg, "decisions", "--now", LATER, "--apply", "--replies", str(replies), "--json", capsys=capsys)
+    again = json.loads(out)
+    assert rc == 0 and again["done"] == [] and [e["result"] for e in again["skipped"]] == ["applied"] and ledger(vault)["replies"]["r1"]["applied"] == 1
+
+
+def test_weekly_apply_does_not_render_over_a_rolled_back_decision(tmp_path, capsys, monkeypatch):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    report = render(vault, cfg, capsys)
+    add_lines(report, "task [[Fresh task]] done")
+    fail_once(monkeypatch, lambda changes, _: any(c.path.name == "Fresh task.md" for c in changes))
+    rc, _, err = run(cfg, "weekly", "--now", "2026-12-13T18:30", "--apply", capsys=capsys, today="2026-12-13")
+    assert rc == 7 and "rolled back" in err and not (vault / "Notes/Projects/Weekly/Weekly 2026-W50.md").exists()
+
+
+# ------------------------------------------------------------ the recogniser and bare names around apply
+def test_the_recogniser_reads_a_numbered_apply_and_leaves_prose_alone():
+    assert pd.looks_like_decision("5 apply 71015efb") and pd.looks_like_decision("- 5 apply: 71015efb")
+    assert not pd.looks_like_decision("We apply the rule every week") and not pd.looks_like_decision("idea apply to everything later on")
+
+
+def test_apply_inside_a_lesson_name_resolves_unless_a_code_follows(tmp_path):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    add_lesson(vault, "When to apply", rule="r")
+    add_lesson(vault)
+    add_lesson(vault, "Approved lesson apply", rule="a decoy")
+    r = parse(cfg, "lesson When to apply drop: obsolete")
+    assert isinstance(r, pd.Decision) and (r.page, r.args["status"]) == ("When to apply", "dropped")
+    r = parse(cfg, f"lesson Approved lesson apply: {pd.rule8(RULE)}")
+    assert isinstance(r, pd.UnparsedLine) and r.message == "apply needs the 8-character code shown in the report"

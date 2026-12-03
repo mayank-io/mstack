@@ -1402,3 +1402,65 @@ def test_queue_pack_routed_rows_are_checked_and_optional(tmp_path):
                 {"routed": [{"subject": "s", "scope": None}]}, {"routed": [{"id": True, "subject": "s"}]}, {"routed": [{"id": None, "subject": "s"}]}):
         with pytest.raises(pc.PortfolioError):
             pw.validate_queue_pack(bad)
+
+
+# ------------------------------------------------------------ lessons ready to land (M4 7c2)
+def test_s7c_one_apply_proposal_per_approved_lesson_with_the_first_line_of_its_diff(tmp_path):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    L = vault / "Notes/Projects/Lessons"
+    (L / "Approved lesson.md").write_text(note("lesson", "Approved lesson", "approved", "Project - Example", "2026-11-30", rule="Measure from entry", promote_to="project"))
+    (L / "Second lesson.md").write_text(note("lesson", "Second lesson", "approved", "Project - Shared", "2026-11-30", rule="Name the file first", promote_to="project"))
+    text, data = render(cfg)
+    applies = [p.line for p in data.proposals if " apply " in p.line]
+    assert applies == [f"lesson [[Approved lesson]] apply {pw.rule8('Measure from entry')}", f"lesson [[Second lesson]] apply {pw.rule8('Name the file first')}"]
+    s6 = text.split("## 6. Lessons")[1].split("## 7.")[0]
+    assert "| [[Approved lesson]] | project | &#45; Measure from entry → under ## Lessons in [[Project - Example]] |" in s6
+    assert "| [[Second lesson]] | project | &#45; Measure from entry" not in s6 and "Name the file first → under ## Lessons in [[Project - Shared]] |" in s6
+    assert "| [[Measure from entry]] | inbox | Measure age from entry into the state | repo-agents | &#45; Measure age from entry into the state → under " \
+           "## Lessons from the portfolio in " in s6   # beside the promote proposal: the diff for its proposed target
+    s10 = text.split("## 10. Decisions and overrides")[1]
+    assert sum(f"· lesson [[Approved lesson]] apply {pw.rule8('Measure from entry')}" in ln for ln in s10.split("\n")) == 1
+
+
+def test_s7c_no_apply_proposal_when_the_lesson_alone_refuses_it(tmp_path):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    L = vault / "Notes/Projects/Lessons"
+    (L / "No project.md").write_text(note("lesson", "No project", "approved", "Project - Example", "2026-11-30", rule="r", promote_to="project").replace('project: "[[Project - Example]]"\n', ""))
+    (L / "No memory dir.md").write_text(note("lesson", "No memory dir", "approved", "Project - Example", "2026-11-30", rule="r", promote_to="memory"))
+    (L / "Odd target.md").write_text(note("lesson", "Odd target", "approved", "Project - Example", "2026-11-30", rule="r", promote_to="blog"))
+    text, data = render(cfg)
+    assert not [p for p in data.proposals if " apply " in p.line]
+    s6 = text.split("## 6. Lessons")[1].split("## 7.")[0]
+    assert "Ready to land" not in s6 and "No project" not in s6 and "No memory dir" not in s6 and "Odd target" not in s6   # only what §10 proposes
+
+
+def test_s7c_lands_as_is_frozen_in_the_pack(tmp_path, capsys):
+    vault, cfg, _ = make_vault(tmp_path, mirror=False)
+    (vault / "Notes/Projects/Lessons/Approved lesson.md").write_text(
+        note("lesson", "Approved lesson", "approved", "Project - Example", "2026-11-30", rule="Measure from entry", promote_to="project"))
+    pack = tmp_path / "pack.json"
+    assert run(cfg, "--now", NOW, "--pack-out", str(pack), capsys=capsys)[0] == 0
+    by = {l["name"]: l for l in json.loads(pack.read_text())["lessons"]}
+    assert by["Approved lesson"]["lands_as"] == "- Measure from entry → under ## Lessons in [[Project - Example]]" and by["Promoted lesson"]["lands_as"] == ""
+    (vault / "Notes/Projects/Project - Example.md").unlink()   # the live diff would now be refused; the frozen one renders
+    rc, out, _ = run(cfg, "--now", NOW, "--from-pack", str(pack), capsys=capsys)
+    assert rc == 0 and "&#45; Measure from entry → under ## Lessons in [[Project - Example]]" in out
+    raw = json.loads(pack.read_text())   # a version 2 pack written before 7c2 has no lands_as: it loads as empty and renders a dash
+    for item in raw["lessons"]:
+        del item["lands_as"]
+    data = pw.WeeklyData.from_json(json.dumps(raw))
+    assert all(l.lands_as == "" for l in data.lessons) and "| [[Approved lesson]] | project | — |" in pw.render_lessons(load(cfg), data)
+    raw["lessons"][0]["lands_as"] = 7
+    with pytest.raises(pc.PortfolioError):
+        pw.WeeklyData.from_json(json.dumps(raw))
+
+
+def test_s7c_lands_as_is_refused_when_any_target_is(tmp_path):
+    vault, cfg, repo = make_vault(tmp_path, mirror=False)
+    (vault / "Notes/Projects/Project - Example.md").write_text(project("Example", repos=(str(repo), str(tmp_path / "missing-repo"))))
+    (vault / "Notes/Projects/Lessons/Approved lesson.md").write_text(
+        note("lesson", "Approved lesson", "approved", "Project - Example", "2026-11-30", rule="Measure from entry", promote_to="repo-agents"))
+    lesson = next(l for l in collect(cfg).lessons if l.name == "Approved lesson")
+    assert lesson.lands_as == f"not applied: {tmp_path / 'missing-repo'} not found"
+    assert pw.lands_where(load(cfg), lesson, "repo-agents") == (lesson.lands_as, "")
+    assert pw.lands_where(load(cfg), lesson, "project")[0] == "under ## Lessons in [[Project - Example]]"   # one target, no refusal

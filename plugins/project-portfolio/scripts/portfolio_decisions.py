@@ -14,10 +14,14 @@ A crash between the page write and the daily-note write of one set leaves the pa
 line; the re-run marks the line ``already so``.
 
 Nothing here reads the vault for anything but names: a line's text is the user's, and its outcome is appended to that very
-line as `` · applied YYYY-MM-DD``, `` · not understood: why``, `` · duplicate``, `` · already so`` or `` · not applied: status``.
+line as `` · applied YYYY-MM-DD`` (for an applied ``lesson … promote to``, followed by `` · ready: lesson [[X]] apply <rule8>; lands
+as: …``), `` · not understood: why``, `` · duplicate``, `` · already so`` or `` · not applied: status``. A set whose write finds a
+file changed since its plan (exit 7) is rolled back in memory and its line left unmarked and unledgered; the other sets
+land, and the run exits 7 so the caller keeps its replies and runs again.
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -35,10 +39,12 @@ from portfolio_core import (
     ensure_projects_readable, escape_cell, escape_untrusted, find_note, find_page, insert_daily_line, norm_name, note_dirs_for, parse_link_target, read_exact, tag_mirror, verify_unchanged,
     write_changes,
 )
+from portfolio_lessons import VAULT_AGENTS, plan_promotion, promotion_diffs, promotion_record, rule8
 from portfolio_transitions import PROMOTE_TARGETS, REVIVE_STATUSES, Plan, WorkingSet, plan_next_step, transition, transition_note
 from portfolio_weekly import (
-    MARKER_RX, OUTCOME_MARKER_RX, OUTCOME_WORD_RX, SECTION_TITLES, SUPPRESSED_FILE, Proposal, dump_ledger, escape_text_keeping_links,
-    format_link, ledger_path, load_ledger, load_recorded_proposals, load_suppressed, parse_now, parse_week, proposal_hash,
+    MARKER_RX, OUTCOME_MARKER_RX, OUTCOME_WORD_RX, SECTION_TITLES, SUPPRESSED_FILE, LessonInfo, Proposal, clean_link_target, dump_ledger,
+    escape_text_keeping_links, format_link, lands_where, ledger_path, lesson_from_page, load_ledger, load_recorded_proposals, load_suppressed,
+    parse_now, parse_week, proposal_hash,
 )
 
 VERBS = ("status", "milestone", "archive", "idea", "task", "tasks", "lesson", "plan", "move", "route", "candidate", "ok")
@@ -56,6 +62,7 @@ NEWEST_FILES = 8
 COMMON_WORD_VERBS = ("plan", "task", "idea", "status", "move")
 ECHO_LIMIT = 200
 STATUS_WORDS = ("active", "paused", "icebox", "completed")
+RULE8_RX = re.compile(r"^[0-9a-fA-F]{8}$")
 ACTION_WORDS = ("keep", "drop", "done", "todo", "park", "promote")   # a model's prose may start with these; alone they are not a decision
 RESULT_APPLIED, RESULT_UNKNOWN, RESULT_DUPLICATE, RESULT_ALREADY, RESULT_NOT_APPLIED, RESULT_ROUTED = (
     "applied", "not understood", "duplicate", "already so", "not applied", "routed")
@@ -143,6 +150,7 @@ class DecisionReport:
     done: list[dict] = field(default_factory=list)
     unknown: list[dict] = field(default_factory=list)
     not_applied: list[dict] = field(default_factory=list)   # understood, refused by the target (code 10); final for the week
+    rolled_back: list[dict] = field(default_factory=list)   # sets whose write found a file changed (7): unmarked, unledgered, read again
     skipped: list[dict] = field(default_factory=list)
     routes: list[dict] = field(default_factory=list)
     touched: list[str] = field(default_factory=list)
@@ -198,7 +206,7 @@ def looks_like_decision(line: str) -> bool:
             return any(w.rstrip(":") in STATUS_WORDS for w in words[1:])
         return any(w.rstrip(":") in ACTION_WORDS for w in words[1:])
     second = words[1].rstrip(":") if len(words) > 1 else ""
-    return is_number(words[0]) and (second in VERBS or second in ACTION_WORDS or second in STATUS_WORDS)
+    return is_number(words[0]) and (second in VERBS or second in ACTION_WORDS or second in STATUS_WORDS or second == "apply")   # ``5 apply <code>`` retargets a lesson
 
 
 def is_number(word: str) -> bool:
@@ -218,8 +226,12 @@ class Resolver:
     def __init__(self, ctx: Context):
         self.ctx = ctx
 
-    def take(self, text: str, kind: str, stop_words: tuple[str, ...] = ()) -> tuple[str, str] | UnparsedLine:
-        """(page basename, remainder) from ``text``; ``kind`` is 'page' (project or program) or a note type tuple key."""
+    def take(self, text: str, kind: str, stop_words: tuple[str, ...] = (), arg_stops: tuple[str, ...] = ()) -> tuple[str, str] | UnparsedLine:
+        """(page basename, remainder) from ``text``; ``kind`` is 'page' (project or program) or a note type tuple key.
+
+        A bare name never ends in a stop word when the stop word ends the line, and never ends in an ``arg_stops`` word followed
+        by an 8-hex code (``apply 71015efb``: a note named "X apply" cannot win over the note X with its action); "When to apply"
+        followed by anything else stays a name."""
         m = WIKI_RX.match(text)
         if m:
             name, rest = m.group(1).strip(), m.group(2)
@@ -232,7 +244,9 @@ class Resolver:
             raw = " ".join(words[:n])
             had_colon = raw.endswith(":")
             name = (raw[:-1] if had_colon else raw).strip("\"'")   # a quoted name, smart quotes already straightened
-            if not name or (stop_words and words[n - 1].lower() in stop_words and n == len(words)):
+            last = words[n - 1].lower()
+            takes_code = n > 1 and n < len(words) and last.rstrip(":") in arg_stops and bool(RULE8_RX.match(words[n].rstrip(":")))
+            if not name or (last in stop_words and n == len(words)) or takes_code:
                 continue
             resolved = self.resolve(name, kind)
             if isinstance(resolved, str):
@@ -304,6 +318,8 @@ def parse_decision(line: str, ctx: Context, key: str = "", ordinal: int = 0) -> 
         if isinstance(taken, UnparsedLine):
             return rebind_unknown(taken, norm, key, ordinal)
         page, tail = taken
+        if tail.strip().lower() == "yes":
+            return unknown("a split is done by hand with set-program; say no to suppress")
         if tail.strip().lower() != "no":
             return unknown("candidate takes only: candidate [[X]] no")
         return decision("suppress", page)
@@ -374,8 +390,8 @@ def parse_decision(line: str, ctx: Context, key: str = "", ordinal: int = 0) -> 
         return unknown("tasks needs: tasks [[Project - X]] keep, or tasks [[Project - X]] drop: reason")
     # idea, task, lesson
     ntype = NOTE_VERBS[verb]
-    stops = ("keep", "drop", "park", "promote", "done", "todo")
-    taken = res.take(rest, ntype, stops)
+    stops = ("keep", "drop", "park", "promote", "done", "todo") + (("apply",) if verb == "lesson" else ())
+    taken = res.take(rest, ntype, stops, ("apply",) if verb == "lesson" else ())
     if isinstance(taken, UnparsedLine):
         return rebind_unknown(taken, norm, key, ordinal)
     note, tail = taken
@@ -383,6 +399,8 @@ def parse_decision(line: str, ctx: Context, key: str = "", ordinal: int = 0) -> 
     hw = head.split(" ")
     action = hw[0].lower() if hw and hw[0] else ""
     if verb == "idea":
+        if action == "why":
+            return unknown("Why and why not are drafted by the weekly for exploring ideas")
         if action == "keep" and len(hw) == 1:
             return decision("note", note, status="exploring", reason=reason or "kept in weekly")
         if action == "park":
@@ -423,7 +441,13 @@ def parse_decision(line: str, ctx: Context, key: str = "", ordinal: int = 0) -> 
         if not reason or len(hw) != 1:
             return unknown("drop needs a reason: lesson [[X]] drop: reason")
         return decision("note", note, status="dropped", reason=reason)
-    return unknown("lesson takes: promote to <target> | drop: reason")
+    if action == "apply":
+        if len(hw) > 1 and hw[1].lower() == "to":
+            return unknown("the target was chosen with promote to")
+        if len(hw) != 2 or reason or not RULE8_RX.match(hw[1]):
+            return unknown("apply needs the 8-character code shown in the report")
+        return decision("promote", note, rule8=hw[1].lower())
+    return unknown("lesson takes: promote to <target> | apply <code> | drop: reason")
 
 
 def resolve_move(res: Resolver, note_text: str, target_text: str) -> tuple[str, str] | UnparsedLine:
@@ -776,6 +800,55 @@ def plan_decision(cfg: Config, d: Decision, today: str, by: str, ledger: dict, i
     return plan.changes, RESULT_APPLIED
 
 
+def read_lesson(cfg: Config, name: str, index: NoteIndex) -> LessonInfo:
+    """The lesson note as the report read it. A malformed key is ``not applied`` (code 10): the line is understood, the note is
+    what refuses it."""
+    hygiene: list[str] = []
+    lesson = lesson_from_page(cfg, find_note(cfg, name, ("lesson",), index=index), hygiene)
+    if hygiene:
+        raise PortfolioError(10, "; ".join(hygiene))
+    return lesson
+
+
+def plan_lesson_apply(cfg: Config, d: Decision, today: str, by: str, index: NoteIndex) -> tuple[list[Change], str, dict]:
+    """``lesson [[X]] apply <rule8>``: the changes, the result word and the ledger fields of the promotion (``promotion_record``:
+    the target paths, and the undo copy of a memory target). The code binds the rule only: the targets are derived again here
+    from the project page as it is now. An edited rule is ``not applied`` (code 10) and the next report proposes the new code; a
+    lesson already promoted is exit 3 (``already so``) and one not approved code 10, both from ``plan_promotion``."""
+    lesson = read_lesson(cfg, d.page, index)
+    if lesson.status == "approved" and rule8(lesson.rule) != d.args["rule8"]:
+        raise PortfolioError(10, "rule changed since the diff")
+    diffs = promotion_diffs(cfg, lesson, index)
+    changes, word = plan_promotion(cfg, lesson, diffs, today, by, WorkingSet(cfg, today), index)
+    return changes, RESULT_ALREADY if word == RESULT_ALREADY else RESULT_APPLIED, promotion_record(cfg, diffs, changes)
+
+
+def clip_rule(text: str, limit: int) -> str:
+    """``text`` cut to ``limit`` characters with an ellipsis, never inside a wikilink: an unclosed ``[[`` is cut away whole."""
+    if len(text) <= limit:
+        return text
+    cut = text[:max(limit - 1, 0)]
+    if cut.rfind("[[") > cut.rfind("]]"):
+        cut = cut[:cut.rfind("[[")]
+    return cut.rstrip() + "…"
+
+
+def ready_apply_detail(cfg: Config, name: str, target: str, index: NoteIndex) -> str:
+    """The acknowledgement of an applied ``promote to``: the ready apply line, where it would land (heading and file, or why not),
+    then the first line of the diff. The rule is cut first to keep the whole within ``ECHO_LIMIT``, a long path after it."""
+    try:
+        lesson = read_lesson(cfg, name, index)
+    except PortfolioError:
+        return ""
+    where, line = lands_where(cfg, lesson, target)
+    prefix = f"ready: lesson [[{clean_link_target(lesson.name)}]] apply {rule8(lesson.rule)}; lands as: "
+    if len(prefix) + 2 > ECHO_LIMIT:
+        return ""   # a name too long to acknowledge whole: the next report shows the proposal
+    head = prefix + clip_rule(where, ECHO_LIMIT - len(prefix))   # a long repo path is cut before the rule is dropped
+    room = ECHO_LIMIT - len(head) - 2
+    return head + (f": {clip_rule(line, room)}" if line and room > 1 else "")
+
+
 def clean_decision_text(s: str) -> str:
     """Free text typed in a decision (a reason, a plan step, a milestone, an until) before it lands on a page: comments, embeds,
     tags and HTML neutralised, wikilinks kept, length bounded."""
@@ -837,7 +910,7 @@ def mark_line(text: str, line_no: int, result: str, today: str, detail: str = ""
     ln = lines[line_no].rstrip("\r")
     cr = "\r" if lines[line_no].endswith("\r") else ""
     if result == RESULT_APPLIED:
-        suffix = f" · applied {today}"
+        suffix = f" · applied {today}" + (f" · {escape_text_keeping_links(clip_rule(detail, ECHO_LIMIT))}" if detail else "")   # a lesson's ready apply line
     elif result in (RESULT_UNKNOWN, RESULT_NOT_APPLIED):
         suffix = f" · {result}: {escape_untrusted(clip_echo(detail))}"   # a message may quote a page name; it must not open a comment or an embed
     else:
@@ -846,26 +919,33 @@ def mark_line(text: str, line_no: int, result: str, today: str, detail: str = ""
     return "\n".join(lines)
 
 
-def materialise(cfg: Config, r: Result, today: str, by: str, ledger: dict, index: NoteIndex) -> tuple[list[Change], str, str]:
-    """One result → its vault changes (none for a skip or an unknown), the result word and the detail. Planned against the disk as it is now."""
+def materialise(cfg: Config, r: Result, today: str, by: str, ledger: dict, index: NoteIndex) -> tuple[list[Change], str, str, dict]:
+    """One result → its vault changes (none for a skip or an unknown), the result word, the detail and the extra ledger fields
+    (a lesson apply's ``targets`` and ``undo``; empty otherwise). Planned against the disk as it is now."""
     if isinstance(r, SkippedLine) and r.reason == "ledger":
         entry = ledger["keys"].get(r.key, {})
-        return [], str(entry.get("result", RESULT_APPLIED)), str(entry.get("detail", ""))
+        return [], str(entry.get("result", RESULT_APPLIED)), str(entry.get("detail", "")), {}
     if isinstance(r, SkippedLine):
-        return [], RESULT_DUPLICATE if r.reason == "duplicate" else r.reason, r.note
+        return [], RESULT_DUPLICATE if r.reason == "duplicate" else r.reason, r.note, {}
     if isinstance(r, UnparsedLine):
-        return [], RESULT_UNKNOWN, r.message
+        return [], RESULT_UNKNOWN, r.message, {}
+    extra: dict = {}
     try:
-        changes, result = plan_decision(cfg, r, today, by, ledger, index)
+        if r.kind == "promote":
+            changes, result, extra = plan_lesson_apply(cfg, r, today, by, index)
+        else:
+            changes, result = plan_decision(cfg, r, today, by, ledger, index)
     except PortfolioError as e:
         if e.code == 3:
-            return [], RESULT_ALREADY, str(e)
+            return [], RESULT_ALREADY, str(e), {}
         if e.code == 2:
-            return [], RESULT_UNKNOWN, str(e)
+            return [], RESULT_UNKNOWN, str(e), {}
         if e.code == 10:   # the decision is understood and refused by its target (a public repo, a changed rule): said on the line, the run goes on
-            return [], RESULT_NOT_APPLIED, str(e)
+            return [], RESULT_NOT_APPLIED, str(e), {}
         raise   # the vault, not the line, is at fault: nothing is recorded against the decision
-    return changes, result, ""
+    if result == RESULT_APPLIED and r.kind == "note" and r.args.get("status") == "approved" and r.args.get("promote_to"):
+        return changes, result, ready_apply_detail(cfg, r.page, r.args["promote_to"], index), extra
+    return changes, result, "", extra
 
 
 def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], ledger: dict, ledger_before: str | None, today: str,
@@ -879,12 +959,12 @@ def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], le
     texts = dict(files)   # the weekly files as they stand, updated as markers land
     if not apply:
         sets = [(r, *materialise(cfg, r, today, by, ledger, index)) for r in results]
-        for r, changes, result, detail in sets:
+        for r, changes, result, detail, _ in sets:
             kind = r.kind if isinstance(r, Decision) else type(r).__name__.lower()
             print(f"{result:<14} {r.source.name}:{r.source.line_no + 1} {kind} {r.line}" + (f" ({detail})" if detail else ""), file=out)
             for c in changes:
                 out.write(c.diff())
-        record(report, [(r, result, detail) for r, _, result, detail in sets], reply_ids)
+        record(report, [(r, result, detail) for r, _, result, detail, _ in sets], reply_ids)
         return
     touched: set[Path] = set(texts) | {ledger_path(cfg), ensure_daily_note(cfg, today).path}
     planned: set[str] = set()
@@ -892,7 +972,7 @@ def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], le
         if r.key in planned:
             continue   # a tick and an ``ok n`` for one proposal: one plan
         planned.add(r.key)
-        changes, _, _ = materialise(cfg, r, today, by, ledger, index)
+        changes, _, _, _ = materialise(cfg, r, today, by, ledger, index)
         touched |= {c.path for c in changes} | {c.new_path for c in changes if c.new_path is not None}
         if isinstance(r, Decision) and r.page:   # and the page itself, even when the plan refused now (an earlier set may unblock it)
             try:
@@ -903,6 +983,14 @@ def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], le
         if isinstance(r, Decision) and r.args.get("project"):
             try:
                 touched.add(find_page(cfg, str(r.args["project"])).path)
+            except PortfolioError:
+                pass
+        if isinstance(r, Decision) and (r.kind == "promote" or r.args.get("promote_to")):   # an earlier set may approve it: its vault targets too
+            touched.add(cfg.vault / VAULT_AGENTS)
+            try:
+                project = parse_link_target(find_note(cfg, r.page, ("lesson",), index=index).get("project"))
+                if project:
+                    touched.add(find_page(cfg, project).path)
             except PortfolioError:
                 pass
     line_of = lambda r: (r.source.path, r.source.line_no)   # noqa: E731
@@ -921,6 +1009,47 @@ def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], le
         ledger_text[0] = new
         return change
 
+    rolled_back: set[tuple] = set()       # weekly lines with a set refused by write_changes (7): never marked in this run
+    rolled_back_replies: set[str] = set()  # replies with such a line: no journal entry in this run
+
+    def restore_set(r: Result, ln: tuple, snapshot: tuple) -> None:
+        entry, ledger_text_before, text, line_outcomes, n_done, wrote = snapshot
+        if entry is None:
+            ledger["keys"].pop(r.key, None)
+        else:
+            ledger["keys"][r.key] = entry
+        ledger_text[0] = ledger_text_before
+        if r.source.path is not None and text is not None:
+            texts[r.source.path] = text
+        if line_outcomes:
+            outcomes[ln] = line_outcomes
+        else:
+            outcomes.pop(ln, None)
+        del done[n_done:]
+        wrote_today.clear()
+        wrote_today.update(wrote)
+        if r.source.kind == "reply":
+            rolled_back_replies.add(r.source.name)
+        else:
+            rolled_back.add(ln)
+
+    summarised: set[str] = set()   # files whose daily summary line landed in this run
+    from_scan: set[int] = set()     # decisions the scan found settled in the ledger, on a line not yet marked
+    acked: set[int] = set()         # results reported as done (or not applied) though they wrote nothing new in this set
+
+    def roll_back_reply(rid: str, e: PortfolioError, r: Result | None = None) -> None:
+        rolled_back_replies.add(rid)
+        report.hygiene.append(f"reply {rid}: {e}; the reply is read again on the next run")
+        report.rolled_back.append({"source": f"reply:{rid}", "line_no": r.source.line_no + 1 if r else 0, "line": r.line if r else "",
+                                   "key": r.key if r else ""})
+
+    def with_summary(name: str, changes: list[Change]) -> list[Change]:
+        a_n, u_n, n_n = count_today(ledger, name, today)   # from the ledger, so a run resumed after a crash counts the whole day
+        link = format_link(name)
+        refused = f", {n_n} not applied" if n_n else ""   # only when there is one: the documented shape stays as it was
+        return add_daily_line(cfg, changes, today, f"- weekly | decisions | {a_n} applied, {u_n} not understood{refused} | {link}",
+                              replaces=r"^- weekly \| decisions \| \d+ applied, \d+ not understood(?:, \d+ not applied)? \| " + re.escape(link) + r"[ \t]*")
+
     def write_all() -> None:
         for r in results:
             if isinstance(r, Decision) and r.kind == "route":
@@ -928,44 +1057,88 @@ def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], le
                 if r.source.kind == "reply" and r.key not in ledger["keys"]:   # a reply line has no marker to re-read: the ledger holds it as routed until --mark
                     ledger["keys"][r.key] = {"applied_on": today, "result": RESULT_ROUTED, "detail": "", "line": clip_echo(r.line), "week": r.source.week,
                                              "source": f"{r.source.kind}:{r.source.name}"}
-                    write_changes([ledger_change()])
+                    text_before = ledger_text[0]
+                    try:
+                        write_changes([ledger_change()])
+                    except PortfolioError as e:
+                        if e.code != 7:
+                            raise
+                        ledger["keys"].pop(r.key, None)   # the reply is read again next hour, this route with it
+                        ledger_text[0] = text_before
+                        done.pop()
+                        roll_back_reply(r.source.name, e, r)
                 continue   # marked by --mark after the queue answered
             from_ledger = (isinstance(r, SkippedLine) and r.reason == "ledger") or is_settled(ledger, r.key)   # the latter: a tick and an ``ok n`` for the same proposal, settled earlier in this run
+            ln = line_of(r)
+            summary_in = ""
+            marks_line = False
+            snapshot = (ledger["keys"].get(r.key), ledger_text[0], texts.get(r.source.path) if r.source.path is not None else None,
+                        list(outcomes.get(ln, [])), len(done), set(wrote_today))   # what one set changes in memory, put back when its write is refused with 7
             if from_ledger:
                 entry = ledger["keys"][r.key]
                 changes, result, detail, applied_on = [], str(entry.get("result", RESULT_APPLIED)), str(entry.get("detail", "")), str(entry.get("applied_on", today))
-                done.append((SkippedLine(r.line, "ledger", r.key, r.source, r.ordinal), result, detail))
+                replayed = SkippedLine(r.line, "ledger", r.key, r.source, r.ordinal)
+                done.append((replayed, result, detail))
+                if isinstance(r, SkippedLine) and r.source.kind == "file":
+                    from_scan.add(id(replayed))   # settled in an earlier run whose line was not marked: reported with the line when it is
             else:
-                changes, result, detail = materialise(cfg, r, today, by, ledger, index)
+                changes, result, detail, extra = materialise(cfg, r, today, by, ledger, index)
                 done.append((r, result, detail))
+                if result == RESULT_ALREADY and changes:
+                    acked.add(id(r))   # a heal wrote the lesson's status: it is reported like an applied decision
                 applied_on = today
-                detail = clip_echo(detail)
-                ledger["keys"][r.key] = {"applied_on": today, "result": result, "detail": detail, "line": clip_echo(r.line), "week": r.source.week,
+                detail = clip_rule(detail, ECHO_LIMIT)
+                ledger["keys"][r.key] = {**extra, "applied_on": today, "result": result, "detail": detail, "line": clip_echo(r.line), "week": r.source.week,
                                          "source": f"{r.source.kind}:{r.source.name}"}
                 if r.source.kind == "file":
                     wrote_today.add(r.source.name)
             if r.source.kind == "file" and r.source.path is not None:
-                ln = line_of(r)
                 outcomes.setdefault(ln, []).append((result, detail, applied_on))
-                if last_of_line[ln] == pos[id(r)]:
+                if last_of_line[ln] == pos[id(r)] and ln not in rolled_back:   # a line with a set rolled back is marked next hour, once
                     text = texts[r.source.path]
                     if not OUTCOME_MARKER_RX.search(text.split("\n")[r.source.line_no].rstrip("\r")):   # the scan already excluded marked lines
                         word, det, when = combine_outcomes(outcomes[ln])
                         marked = mark_line(text, r.source.line_no, word, when, det)
                         changes.append(Change(r.source.path, text, marked))
                         texts[r.source.path] = marked
+                        marks_line = True
                 if last_of_file[r.source.name] == id(r) and r.source.name in wrote_today and any(count_today(ledger, r.source.name, today)):
-                    a_n, u_n, n_n = count_today(ledger, r.source.name, today)   # from the ledger, so a run resumed after a crash counts the whole day
-                    link = format_link(r.source.name)
-                    refused = f", {n_n} not applied" if n_n else ""   # only when there is one: the documented shape stays as it was
-                    changes = add_daily_line(cfg, changes, today, f"- weekly | decisions | {a_n} applied, {u_n} not understood{refused} | {link}",
-                                             replaces=r"^- weekly \| decisions \| \d+ applied, \d+ not understood(?:, \d+ not applied)? \| " + re.escape(link) + r"[ \t]*")
+                    changes = with_summary(r.source.name, changes)
+                    summary_in = r.source.name
             if from_ledger and not changes:
                 continue   # nothing new to write for a line the ledger already settled
             changes.append(ledger_change())
-            verify_unchanged(changes)
-            write_changes(changes)
+            try:
+                verify_unchanged(changes)
+                write_changes(changes)
+            except PortfolioError as e:
+                if e.code != 7:
+                    raise
+                restore_set(r, ln, snapshot)   # a file changed under this set (the vault AGENTS.md, a page): this line is retried next hour, the run goes on
+                report.hygiene.append(f"{r.source.name}:{r.source.line_no + 1}: {e}; the line is read again on the next run")
+                report.rolled_back.append({"source": f"{r.source.kind}:{r.source.name}", "line_no": r.source.line_no + 1, "line": r.line, "key": r.key})
+                continue
+            if summary_in:
+                summarised.add(summary_in)
+            if marks_line:   # the line is acknowledged now, with the decisions an earlier run settled
+                acked.update(id(d[0]) for d in done if id(d[0]) in from_scan and d[0].source.kind == "file" and line_of(d[0]) == ln)
+        for name in sorted(wrote_today - summarised):   # the set that carried a file's summary was rolled back: the summary of the sets that landed
+            if any(count_today(ledger, name, today)):
+                change = with_summary(name, [])
+                try:
+                    verify_unchanged(change)
+                    write_changes(change)
+                except PortfolioError as e:
+                    if e.code != 7:
+                        raise
+                    report.hygiene.append(f"daily note: {e}; the summary of {name} is written on the next run")
+        # a line with a rolled-back set is reported once, next hour, with all its decisions: the ones that landed leave this run's report
+        done[:] = [d for d in done if not (d[0].source.kind == "file" and line_of(d[0]) in rolled_back)]
+        replies_before = copy.deepcopy(ledger.get("replies"))
+        journalled: list[str] = []
         for rid in reply_ids:   # the journal, once every line of the reply is settled (a route waits for --mark)
+            if rid in rolled_back_replies:
+                continue   # a line of it was rolled back: the reply is read again, its settled lines skipped by the ledger
             mine = [(r, res) for r, res, _ in done if r.source.kind == "reply" and r.source.name == rid]
             if any(res == RESULT_ROUTED and ledger["keys"].get(r.key, {}).get("result") == RESULT_ROUTED for r, res in mine):
                 continue
@@ -974,10 +1147,23 @@ def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], le
             if counts.count(RESULT_NOT_APPLIED):   # only when there is one, so the journal's shape is unchanged otherwise
                 entry["not_applied"] = counts.count(RESULT_NOT_APPLIED)
             ledger.setdefault("replies", {})[rid] = entry
+            journalled.append(rid)
+        text_before = ledger_text[0]
         final = ledger_change()
         if final.after != (final.before or ""):
-            verify_unchanged([final])
-            write_changes([final])
+            try:
+                verify_unchanged([final])
+                write_changes([final])
+            except PortfolioError as e:
+                if e.code != 7:
+                    raise
+                if replies_before is None:   # the journal is not written: those replies are read again, their settled lines skipped by the ledger
+                    ledger.pop("replies", None)
+                else:
+                    ledger["replies"] = replies_before
+                ledger_text[0] = text_before
+                for rid in journalled:
+                    roll_back_reply(rid, e)
 
     only_file_routes = all(isinstance(r, Decision) and r.kind == "route" and r.source.kind == "file" for r in results)
     if git_dir is None or only_file_routes:   # pending file routes write nothing: no lock, no tag, no snapshot every hour
@@ -990,7 +1176,7 @@ def apply_results(cfg: Config, results: list[Result], files: dict[Path, str], le
             print(f"restore point: tag {report.tag} on the mirror", file=sys.stderr)
             write_all()
     report.touched = sorted(str(p) for p in touched)
-    record(report, done, reply_ids)
+    record(report, done, reply_ids, acked)
 
 
 def count_today(ledger: dict, file_name: str, today: str) -> tuple[int, int, int]:
@@ -1006,7 +1192,7 @@ def combine_outcomes(outcomes: list[tuple[str, str, str]]) -> tuple[str, str, st
         return outcomes[0]
     when = max(o[2] for o in outcomes)
     if all(o[0] in SETTLED for o in outcomes):
-        return RESULT_APPLIED, "", when
+        return RESULT_APPLIED, "; ".join(o[1] for o in outcomes if o[0] == RESULT_APPLIED and o[1]), when   # a ready apply line survives ``ok 1,3``
     settled = sum(o[0] in SETTLED for o in outcomes)
     open_ = [o for o in outcomes if o[0] not in SETTLED]
     word = RESULT_NOT_APPLIED if all(o[0] == RESULT_NOT_APPLIED for o in open_) else RESULT_UNKNOWN
@@ -1033,11 +1219,15 @@ def add_daily_line(cfg: Config, changes: list[Change], today: str, line: str, re
     return changes[:weekly_at] + [Change(daily.path, daily.before, put(daily.text))] + changes[weekly_at:]   # the daily note lands before the marker
 
 
-def record(report: DecisionReport, done: list[tuple[Result, str, str]], reply_ids: list[str]) -> None:
+def record(report: DecisionReport, done: list[tuple[Result, str, str]], reply_ids: list[str], acked: set[int] | None = None) -> None:
+    """The run's outcomes into the report's buckets. A result in ``acked`` (a heal, or a decision settled earlier and marked with
+    its line in this run) goes to ``done``, or ``not_applied``, so the caller acknowledges the line once."""
     for r, result, detail in done:
         entry = {"source": f"{r.source.kind}:{r.source.name}", "line_no": r.source.line_no + 1, "line": r.line, "result": result, "detail": detail,
                  "key": r.key}
-        if isinstance(r, Decision) and r.kind == "route":
+        if acked and id(r) in acked and result != RESULT_UNKNOWN:
+            (report.not_applied if result == RESULT_NOT_APPLIED else report.done).append(entry)
+        elif isinstance(r, Decision) and r.kind == "route":
             report.routes.append({"item": r.args["item"], "scope": r.args["scope"], "key": r.key, "source": entry["source"], "week": r.source.week,
                                    "line": r.line})
         elif result == RESULT_APPLIED and not isinstance(r, SkippedLine):
@@ -1116,7 +1306,8 @@ def mark_routes(cfg: Config, keys: list[dict], today: str, now: dt.datetime, git
 def run_decisions(cfg: Config, args, today: str, git_dir: Path | None, out: TextIO) -> int:
     """``portfolio.py decisions``: scan quiet files and the replies file, apply, print; ``--mark --keys`` records route outcomes.
 
-    Exit 0 when something was applied, recorded or emitted; 3 when the run found nothing to do (§5.1). With ``--json`` the
+    Exit 0 when something was applied, recorded or emitted; 3 when the run found nothing to do (§5.1); 7 when a set was rolled
+    back because a file changed under it (the other sets landed; the run is repeated next hour). With ``--json`` the
     summary is the only stdout; diffs of a dry run go to stderr."""
     now = parse_now(args.now) if getattr(args, "now", None) else dt.datetime.now()
     as_json = bool(getattr(args, "json", False))
@@ -1140,6 +1331,8 @@ def run_decisions(cfg: Config, args, today: str, git_dir: Path | None, out: Text
     elif args.apply:
         print(f"decisions: {len(report.done)} applied, {len(report.unknown)} not understood, {len(report.not_applied)} not applied, "
               f"{len(report.skipped)} skipped, {len(report.routes)} route(s)", file=sys.stderr)
+    if report.rolled_back:
+        return 7   # after every other set landed and the summary was printed: the caller keeps the replies held and runs again next hour
     return 0 if (report.done or report.unknown or report.not_applied or report.routes or report.skipped or report.reply_ids) else 3
 
 
