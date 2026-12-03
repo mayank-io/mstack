@@ -48,7 +48,7 @@ import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _browse import browse_page  # noqa: E402
+from _browse import browse_page, capture_mode  # noqa: E402
 from youtube_slides import find_slide_cues  # noqa: E402
 
 
@@ -492,7 +492,13 @@ class BrowserExtractor:
                       file=sys.stderr)
                 print("=" * 60 + "\n", file=sys.stderr)
 
-            result = await self._extract_from_page(page, video_url)
+            vid = _extract_video_id(video_url)
+            # in capture mode youtu.be and m.youtube.com links are read at the canonical watch page, the host the login
+            # check landed on; the caller's URL stays the one reported, and outside capture mode nothing is rewritten
+            nav_url = f"https://www.youtube.com/watch?v={vid}" if vid and capture_mode() else video_url
+            result = await self._extract_from_page(page, nav_url)
+            if isinstance(result, dict) and result.get('url') == nav_url and nav_url != video_url:
+                result['url'] = video_url
             if export_cookies:
                 self._export_cookies(page)
             return result
@@ -900,6 +906,9 @@ async def main():
                        help='Whisper model to use for fallback (tiny, base, small, medium, large)')
     parser.add_argument('--no-api', action='store_true',
                        help='Skip youtube_transcript_api and go straight to the browser tier')
+    parser.add_argument('--no-cookies', action='store_true',
+                       help='Never export the browser session cookies for yt-dlp (the capture worker requires this; '
+                            'member-only audio then has no Whisper fallback)')
 
     args = parser.parse_args()
 
@@ -947,7 +956,7 @@ async def main():
         print("\n[2/3] Trying the gstack browser (headed)...", file=sys.stderr)
         extractor = BrowserExtractor()
         try:
-            browser_result = await extractor.extract(args.url)
+            browser_result = await extractor.extract(args.url, export_cookies=not (args.no_cookies or capture_mode()))
         except RuntimeError as e:
             # _browse.py refuses to run when gstack is missing or stuck in
             # `launched` mode, because a logged-out capture looks like a
