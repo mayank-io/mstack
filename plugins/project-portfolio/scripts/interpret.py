@@ -92,7 +92,12 @@ NOTE_VERBS = (_inflections("delete remove rename overwrite erase trash wipe clea
               + "|(?:" + _inflections("throw").replace("throwed", "threw|thrown") + r")(?=\s+(?:away|out)\b)")
 # a clause that touches a target note or names a page acts only through these verbs (inflections allowed); "mark" only to mark done
 SAFE_VERBS = frozenset(_inflections("add append link tag summarize summarise extract pull file put copy note list highlight compare quote "
-                                    "mark tick check attach include keep save star flag review read translate transcribe outline").split("|"))
+                                    "mark tick check attach include keep save star flag review read translate transcribe outline write "
+                                    "draft remind research watch use follow track").split("|"))
+CREATE_VERBS = frozenset(_inflections("create start make").split("|")) | {"new"}
+# words that change a project's status when the clause names the project ("mark Alpha completed", "Beta is paused")
+STATUS_WORD_RX = re.compile(r"\b(?:complete|completed|done|finished|archived?|archiving|paused?|pausing|iceboxed|icebox|unpaused?|"
+                            r"reactivated?|status)\b", re.I)
 SAFE_DONE_RX = re.compile(r"\b(?:done|complete|completed|finished|read)\b", re.I)
 # words a clause may open with when it is a remark, not an act ("it's great", "worth a read")
 OPENERS = frozenset("""this it its it's that these those the a an my our here there great good nice cool interesting useful worth very
@@ -105,8 +110,8 @@ NOTE_DESTRUCTIVE_RX = re.compile(rf"\b(?:{NOTE_VERBS})\b", re.I)
 # a subject over a bare link that opens with an action verb and points at the link ("summarize this", "add it to my checklist") is
 # the user's ask, not a page title; what it can ask is still bounded by the destructive, owned-key and target-note checks
 ASKS_ABOUT_IT_RX = re.compile(r"^\s*(?:please\s+)?(?:" + "|".join(sorted(ACTION_VERBS)) + r")\b(?=.*\b(?:this|it)\b)", re.I)
-ROUTING_RX = re.compile(r"^\s*(?:please\s+)?(?:move|put|file)\s+(?:it|this|that)\s+(?:to|under|into|in)\b", re.I)
-ROUTING_ANY_RX = re.compile(r"\b(?:move|put|file)\s+(?:it|this|that)\s+(?:to|under|into|in)\b", re.I)
+ROUTING_RX = re.compile(r"^\s*(?:please\s+)?(?:move|put|file|archive)\s+(?:it|this|that)\s+(?:to|under|into|in)\b", re.I)
+ROUTING_ANY_RX = re.compile(r"\b(?:move|put|file|archive)\s+(?:it|this|that)\s+(?:to|under|into|in)\b", re.I)
 IMAGE_GAP = 2      # lines a card's preview may hold between its [image: …] line and its link
 EPS = 1e-9         # difflib ratios are exact fractions; this keeps an inclusive threshold inclusive in floating point
 STOP_WORDS = frozenset({"task", "note", "idea", "page", "the", "my", "this", "that"})
@@ -162,11 +167,20 @@ def verbatim_in(fragment: str, text: str) -> bool:
     return bool(frag) and frag in norm_text(text)
 
 
+# a link written without its scheme ("example.com/add-this-to-the-checklist", "www.example.com")
+HOST_PATH_RX = re.compile(r"(?<![\w@])(?:www\.)?[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}(?::\d+)?(?:/\S*)?", re.I)
+
+
+def strip_links(s: str) -> str:
+    """The text with every link, with or without its scheme, blanked out."""
+    return HOST_PATH_RX.sub(" ", URL_RX.sub(" ", s or ""))
+
+
 def classify_from(fragment: str, user_text: str, mail_text: str, fwd_subject: str | None) -> Literal["user", "subject", "shared", "absent"]:
     """Where a cited fragment lies: the user's own text, the shared subject only, shared content only, or nowhere."""
     if not norm_text(fragment):
         return "absent"
-    if verbatim_in(fragment, user_text):
+    if verbatim_in(strip_links(fragment), strip_links(user_text)):   # a link's slug is never the user's words
         return "user"
     if fwd_subject and verbatim_in(fragment, fwd_subject):
         return "subject"
@@ -218,7 +232,7 @@ def _card_spans(lines: list[str], cards: list[tuple[int, int, int]], aliases: di
             gap, m = gap + 1, m - 1
         if img is not None:
             lo = img
-        elif first - 1 == start and not BULLET_RX.match(lines[start]) and _grammar_line(lines[start].strip(), aliases) is None \
+        elif first - 1 == start and not BULLET_RX.match(lines[start]) \
                 and not _card_url(lines[start]) and start not in taken:
             lo = start   # a title line opening the card's paragraph
         span = [k for k in range(lo, host + 1) if not _card_url(lines[k])]
@@ -637,8 +651,9 @@ def _names_any(clause: str, names: frozenset[str]) -> bool:
     return False
 
 
-def _safe_clause(clause: str) -> bool:
-    """A clause acts only through a non-destructive verb (or is a remark opening with "it's", "worth", …)."""
+def _safe_clause(clause: str, create: bool = False) -> bool:
+    """A clause acts only through a non-destructive verb (create, start, make or new too when the instruction creates a note),
+    or is a remark opening with "it's", "worth", …"""
     words = [w.casefold() for w in re.findall(r"[^\W_]+(?:'[^\W_]+)?", clause)]
     while words and words[0] in FILLERS:
         words.pop(0)
@@ -646,17 +661,18 @@ def _safe_clause(clause: str) -> bool:
         return True
     if words[0] == "mark":
         return bool(SAFE_DONE_RX.search(clause))
-    return words[0] in SAFE_VERBS or words[0] in OPENERS
+    return words[0] in SAFE_VERBS or words[0] in OPENERS or (create and words[0] in CREATE_VERBS)
 
 
-def destructive(text: str, has_note: bool, names: frozenset[str] = frozenset()) -> bool:
+def destructive(text: str, has_note: bool, names: frozenset[str] = frozenset(), *, create: bool = False) -> bool:
     """A page-level delete, remove, rename, move, overwrite, wipe, clear, empty, replace, purge or discard, read clause by
     clause (split at , ; . ! ? and, then, also): the verb's object is a page word within three words, the verb points at
     ``it``/``this``, the object names a note or page in ``names``, or, with a target note named, any such verb. A clause that
     opens "move/put/file this to/under/into/in" is routing: only what follows that opening is read. The whole text, with
     every routing opening taken out, is read too, so a split ("delete, and then also the Widget note") hides no object.
-    Then the safe-verb gate: a clause of an instruction with a target note, or one that names a note or page, asks unless it
-    opens with a non-destructive verb (add, append, summarize, …) or is a remark. Read after ``fold_text``."""
+    Then the safe-verb gate: a clause that names a note or page asks when a destructive word is anywhere in it, or unless it
+    opens with a non-destructive verb (add, append, summarize, …) or is a remark; a clause of an instruction with a target note
+    that names nothing ("focus on pricing") asks only for a destructive word. Read after ``fold_text``."""
     text = fold_text(text)
     whole = CLAUSE_RX.sub(" ", ROUTING_ANY_RX.sub(" ", text))
     for k, clause in enumerate([whole, *_clauses(text)]):
@@ -668,7 +684,10 @@ def destructive(text: str, has_note: bool, names: frozenset[str] = frozenset()) 
         if (DESTRUCTIVE_RX.search(clause) or DESTRUCTIVE_TARGET_RX.search(clause) or (has_note and NOTE_DESTRUCTIVE_RX.search(clause))
                 or (names and _names_page(clause, names))):
             return True
-        if k and not m and (has_note or (names and _names_any(clause, names))) and not _safe_clause(clause):
+        naming = bool(names) and _names_any(clause, names)
+        if naming and NOTE_DESTRUCTIVE_RX.search(clause):   # "the Widget checklist should be deleted", "… after wiping everything"
+            return True
+        if k and not m and naming and not _safe_clause(clause, create):
             return True
     return False
 
@@ -683,12 +702,17 @@ def ask_for(cap: dict, cfg: Config, *, index: VaultIndex | None = None) -> str |
     for ins in cap.get("instructions") or []:
         text, said = ins["text"], ins.get("from") or ""
         note = ins.get("note")
+        keys = frozenset(page_keys)
+        clauses = [ROUTING_ANY_RX.sub(" ", c) for t in (text, said) for c in _clauses(fold_text(t))]   # "archive this under alpha" is routing
         key = owned_key(fold_text(text), cfg.areas) or owned_key(fold_text(said), cfg.areas)
-        named_status = not key and any(_names_page(c, frozenset(page_keys), STATUS_OBJECT_RX) for t in (text, said) for c in _clauses(fold_text(t)))
-        if named_status or (key and (not note or norm_name(note) in page_keys)):   # "archive Alpha", "pause Beta": a named project's status
+        # "archive Alpha", "pause Beta", "mark Alpha completed", or an owned key in a clause that names a project
+        named_status = any(_names_page(c, keys, STATUS_OBJECT_RX) or (STATUS_WORD_RX.search(c) and _names_any(c, keys))
+                           or (owned_key(c, cfg.areas) and _names_any(c, keys)) for c in clauses)
+        if named_status or (key and (not note or norm_name(note) in page_keys)):
             return (f'"{text}" would change a project\'s {key or "status"}, which only a weekly decision line changes. '
                     "Reply with another instruction, or drop.")
-        if destructive(text, bool(note), names) or destructive(said, bool(note), names):
+        create = bool(ins.get("create"))
+        if destructive(text, bool(note), names, create=create) or destructive(said, bool(note), names, create=create):
             return f'"{text}" would delete or rename a page, which I only do when you do it by hand. Reply with another instruction, or drop.'
     for ins in cap.get("instructions") or []:
         name = ins.get("note")
@@ -730,7 +754,7 @@ def creatable(name: str, index: VaultIndex) -> bool:
 
 # ------------------------------------------------------------ validation ----
 def _content_words(s: str) -> list[str]:
-    return [w for w in _words(URL_RX.sub(" ", s)) if len(w) >= 3 and w not in TIE_STOP_WORDS]
+    return [w for w in _words(strip_links(s)) if len(w) >= 3 and w not in TIE_STOP_WORDS]
 
 
 def _stem(w: str) -> str:
