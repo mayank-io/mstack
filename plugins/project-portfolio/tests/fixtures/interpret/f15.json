@@ -21,7 +21,7 @@
       "text": "summarize",
       "note": null,
       "create": false,
-      "from": "summarize this"
+      "from": "summarize this and put it under beta"
      }
     ],
     "tasks": [],

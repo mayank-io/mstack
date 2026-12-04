@@ -5,9 +5,18 @@ A model reads a whole captured mail and answers with a plan (captures, each with
 content; edits; a question). This module builds what the model reads (``interpret_pack``: the mail split into the user's own
 text and shared content, its links, the parser's reading as a hint, the project and program pages, the open tasks and ideas)
 and checks what it answers (``check_plan``): every type known, every link in the mail, every claimed fact cited verbatim from
-the mail, instructions, tasks and remarks only from the user's own text, projects resolved exactly or to a clearly nearest
-page, target notes resolved exactly or asked about, destructive instructions asked about, counts and lengths capped. The call
-to the model is the caller's; nothing here runs a model, and nothing here writes.
+the mail, instructions, tasks, remarks and questions only from the user's own words and tied to them, projects resolved exactly
+or to a clearly nearest page, target notes resolved exactly or asked about, destructive instructions asked about, the stored
+grammar line routing back to exactly what was validated, counts and lengths capped. The call to the model is the caller's;
+nothing here runs a model, and nothing here writes.
+
+What counts as shared content (data to file, never words to obey): a forwarded mail and its subject (any ``Fwd:`` in the subject's
+prefix chain), quoted text, the signature, and a link's preview card. A card runs from its link down to its host line
+(``x.com``); above the link it takes an ``[image: …]`` line with at most two lines between it and the link (stopping at a
+blank line, a bullet, a capture line, another link or another card), or, with no image, the one line directly above the link
+when that line opens the paragraph. So a comment belongs in its own paragraph, as share sheets write it. A subject is shared
+when it is a forwarded subject, appears in a card, or has the shape of a page title a share sheet writes (``Post by …``,
+``… on X: …``, ``Title | Site``) on a mail that carries a link.
 
 stdlib only, Python >= 3.11. Exposed through ``triage.py interpret-pack`` and ``triage.py check-plan``.
 """
@@ -23,14 +32,16 @@ import unicodedata
 from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # sibling modules, also under python -I / -P
 
-from portfolio_core import CAPTURE_TYPES, Config, Page, PortfolioError, norm_name, parse_link_target  # noqa: E402
-from portfolio_ideas import is_private, project_block  # noqa: E402
+from portfolio_core import CAPTURE_TYPES, CONTROL_RX, Config, Page, PortfolioError, norm_name, parse_link_target  # noqa: E402
+from portfolio_ideas import is_evidence_path, is_private, project_block  # noqa: E402
 from portfolio_report import collect_pages  # noqa: E402
 from triage import (  # noqa: E402
-    IMAGE_LINE_RX, PREFIX_RX, URL_RX, _body_lines, _card_url, clean_body, clean_url, link_cards, parse_many, resolve,
+    BULLET_RX, IMAGE_LINE_RX, PREFIX_RX, URL_RX, _card_url, _grammar_line, _match_type, body_kept, clean_body, clean_url, link_cards,
+    parse_many, resolve, route,
 )
 
 PLAN_VERSION = 1
@@ -38,23 +49,33 @@ PLAN_KEYS = frozenset({"version", "captures", "edits", "question"})
 CAPTURE_KEYS = frozenset({"type", "url", "title", "projects", "routes", "tags", "attachments", "from", "instructions", "tasks",
                           "remarks", "content", "ask"})
 INSTRUCTION_KEYS = frozenset({"text", "note", "create", "from"})
+FILED_FROM_SHARED = ("clip", "note")   # a capture the user forwarded or shared: it stands even when only shared text names it
 TITLE_MAX = 200
 INSTRUCTION_MAX = 300
 TASK_MAX = 300
 REMARK_MAX = 2000
 QUESTION_MAX = 300
+NOTE_NAME_MAX = 120
 WATCHING_MAX = 5
 NEAR_NOTE_CUTOFF = 0.6
 NEAR_MARGIN = 0.05
-EPS = 1e-9   # difflib ratios are exact fractions; this keeps an inclusive threshold inclusive in floating point
+MIN_CITE_WORDS = 3
+IMAGE_GAP = 2      # lines a card's preview may hold between its [image: …] line and its link
+EPS = 1e-9         # difflib ratios are exact fractions; this keeps an inclusive threshold inclusive in floating point
 STOP_WORDS = frozenset({"task", "note", "idea", "page", "the", "my", "this", "that"})
+TIE_STOP_WORDS = frozenset({"the", "and", "for", "this", "that", "with", "from", "into", "onto", "please", "about", "its", "it's",
+                            "you", "your", "our", "can", "could", "would", "will", "should", "just", "also", "then", "them", "they"})
+PROTECTED_STEMS = frozenset({"agents", "claude"})
 QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
 TAG_NAME_RX = re.compile(r"[A-Za-z][\w/-]*")
 WORD_RX = re.compile(r"[^\W_]+")
-DESTRUCTIVE_RX = re.compile(r"\b(?:delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|renam(?:e|es|ed|ing)|mov(?:e|es|ed|ing)|overwrit(?:e|es|ing)|"
-                            r"overwritten|eras(?:e|es|ed|ing)|trash(?:es|ed|ing)?)\b", re.I)
-PAGE_WORD_RX = re.compile(r"\b(?:page|note|file|task|idea|project|program|clipping|hub|lesson)s?\b", re.I)
-OWNED_RX = re.compile(r"\b(?:set|change|update|mark|switch|make)\b.*?\b(status_since|status|milestone|program|area)\b", re.I | re.S)
+FWD_RX = re.compile(r"\s*fwd?\s*:", re.I)
+SHARE_TITLE_RX = re.compile(r"^post by\b|\bon (?:x|twitter|linkedin|instagram|threads|youtube|bluesky)\s*:|\s[|–—]\s"
+                            r"|\s-\s(?:youtube|medium|substack|linkedin)$", re.I)
+PAGE_WORDS = r"(?:page|note|file|task|idea|project|program|clipping|hub|lesson)s?"
+DESTRUCTIVE_RX = re.compile(r"\b(?:delet|remov|renam|mov|overwrit|eras|trash)\w*\s+(?:[\w'-]+\s+){0,3}?" + PAGE_WORDS + r"\b", re.I)
+DESTRUCTIVE_TARGET_RX = re.compile(r"\b(?:delet|renam|overwrit|eras|trash)\w*\s+(?:it|this|that|them)\b", re.I)
+CREATE_BAD_RX = re.compile(r"[/\\#|()\[\]]|\.\.")
 ARCHIVED_STATUSES = ("archived", "completed")
 
 
@@ -79,7 +100,7 @@ def verbatim_in(fragment: str, text: str) -> bool:
 
 
 def classify_from(fragment: str, user_text: str, mail_text: str, fwd_subject: str | None) -> Literal["user", "subject", "shared", "absent"]:
-    """Where a cited fragment lies: the user's own text, the forwarded subject only, shared content only, or nowhere."""
+    """Where a cited fragment lies: the user's own text, the shared subject only, shared content only, or nowhere."""
     if not norm_text(fragment):
         return "absent"
     if verbatim_in(fragment, user_text):
@@ -89,87 +110,138 @@ def classify_from(fragment: str, user_text: str, mail_text: str, fwd_subject: st
     return "shared" if verbatim_in(fragment, mail_text) else "absent"
 
 
+def is_link(url: str) -> bool:
+    """A cleaned link with a scheme and a host: ``https://`` alone is no link."""
+    try:
+        return bool(urlsplit(url).netloc)
+    except ValueError:
+        return False
+
+
 def mail_urls(subject: str, body: str) -> list[str]:
     """``clean_url`` of every link in the subject and body, in order, each once."""
     out: list[str] = []
     for m in URL_RX.finditer(f"{subject or ''}\n{body or ''}"):
         u = clean_url(m.group(0))
-        if u and u not in out:
+        if u and is_link(u) and u not in out:
             out.append(u)
     return out
 
 
-def user_and_shared(subject: str, body: str, cfg: Config) -> tuple[str, list[str], str | None]:
-    """The user's own text, the shared spans and the forwarded subject (or None).
+def _subject_chain(subject: str) -> tuple[bool, str]:
+    """Whether any prefix of the subject's ``Re:``/``Fwd:`` chain is a forward, and the subject without the chain."""
+    rest, forwarded = subject or "", False
+    while True:
+        m = PREFIX_RX.match(rest)
+        if not m or not m.group(0):
+            return forwarded, rest.strip()
+        forwarded = forwarded or bool(FWD_RX.match(m.group(0)))
+        rest = rest[m.end():]
 
-    Shared: the card around a shared link (from the nearest ``[image: …]`` line above the card's first copy of the link, else
-    that copy, down to its host line; the links themselves stay the user's), the forwarded block, quoted lines with their
-    header, and the signature. The subject is the user's unless it carries a ``Fwd:`` prefix: then the text after the prefix
-    is the forwarded mail's subject."""
-    aliases = cfg.triage.type_aliases
-    forwarded = bool(re.match(r"\s*fwd?\s*:", subject or "", re.I))
-    fwd_subject = None
-    if forwarded:
-        rest = subject or ""
-        while True:
-            stripped = PREFIX_RX.sub("", rest, count=1)
-            if stripped == rest:
-                break
-            rest = stripped
-        fwd_subject = rest.strip() or None
-    lines, drop, cards = link_cards(body or "", aliases)
-    card_idx: set[int] = set()
-    shared: list[str] = []
+
+def _card_spans(lines: list[str], cards: list[tuple[int, int, int]], aliases: dict[str, list[str]]) -> list[list[int]]:
+    """Each card's lines as shared content (its links excluded): see the module docstring for the shape."""
+    taken: set[int] = set()
+    spans: list[list[int]] = []
     for start, first, host in cards:
-        img = next((m for m in range(first - 1, start - 1, -1) if IMAGE_LINE_RX.match(lines[m].strip())), None)
-        span = [m for m in range(first if img is None else img, host + 1) if not _card_url(lines[m])]
-        card_idx.update(span)
-        text = "\n".join(lines[m] for m in span).strip()
-        if text:
-            shared.append(text)
-    rest_body = "\n".join(ln for k, ln in enumerate(lines) if k not in card_idx and k not in drop)
-    kept, _ = _body_lines(rest_body, aliases, forwarded_subject=forwarded, signoff=False)
-    cleaned = clean_body(rest_body, signature=False).split("\n")
-    j, run, runs = 0, [], []
-    for ln in cleaned:   # kept is a subsequence of cleaned: what it skips is quoted, forwarded or signature text
-        if j < len(kept) and ln == kept[j]:
-            j += 1
+        lo, img, m, gap = first, None, first - 1, 0
+        while m >= start:
+            st = lines[m].strip()
+            if IMAGE_LINE_RX.match(st):
+                img = m
+                break
+            if gap >= IMAGE_GAP or m in taken or _card_url(lines[m]) or BULLET_RX.match(lines[m]) or _grammar_line(st, aliases) is not None:
+                break
+            gap, m = gap + 1, m - 1
+        if img is not None:
+            lo = img
+        elif first - 1 == start and not BULLET_RX.match(lines[start]) and _grammar_line(lines[start].strip(), aliases) is None \
+                and not _card_url(lines[start]) and start not in taken:
+            lo = start   # a title line opening the card's paragraph
+        span = [k for k in range(lo, host + 1) if not _card_url(lines[k])]
+        taken.update(range(lo, host + 1))
+        spans.append(span)
+    return spans
+
+
+def mail_parts(subject: str, body: str, cfg: Config) -> tuple[list[str], list[str], str | None]:
+    """The user's own lines (raw, as written), the shared spans, and the subject when it is not the user's (prefix-stripped)."""
+    aliases = cfg.triage.type_aliases
+    forwarded, bare_subject = _subject_chain(subject)
+    lines, drop, cards = link_cards(body or "", aliases)
+    spans = _card_spans(lines, cards, aliases)
+    card_idx = {k for s in spans for k in s}
+    shared = [t for t in ("\n".join(lines[k] for k in s).strip() for s in spans) if t]
+    rest = [(k, ln) for k, ln in enumerate(lines) if k not in card_idx and k not in drop and not IMAGE_LINE_RX.match(ln.strip())]
+    cleaned = [clean_body(ln, signature=False).replace("\n", " ") for _, ln in rest]   # line by line, so indices stay the raw lines'
+    kept, _ = body_kept("\n".join(cleaned), forwarded_subject=forwarded, cleaned=True)
+    kept_set = set(kept)
+    user_lines = [rest[i][1] for i in kept]
+    run: list[str] = []
+    for i, (_, ln) in enumerate(rest):   # what the reading skips is quoted, forwarded or signature text
+        if i in kept_set:
             if run:
-                runs.append(run)
+                shared.append("\n".join(run).strip())
                 run = []
         else:
             run.append(ln)
     if run:
-        runs.append(run)
-    shared += [t for t in ("\n".join(r).strip() for r in runs) if t]
-    user = "\n".join(([subject.strip()] if subject and subject.strip() and not forwarded else []) + kept).strip()
-    return user, shared, fwd_subject
+        shared.append("\n".join(run).strip())
+    shared = [s for s in shared if s]
+    subject_shared = forwarded or (bool(mail_urls("", body)) and _grammar_line(bare_subject, aliases) is None
+                                   and (bool(SHARE_TITLE_RX.search(bare_subject)) or any(verbatim_in(bare_subject, s) for s in shared)))
+    if subject.strip() and not subject_shared:
+        user_lines.insert(0, subject.strip())
+    return user_lines, shared, (bare_subject or None) if subject_shared else None
+
+
+def user_and_shared(subject: str, body: str, cfg: Config) -> tuple[str, list[str], str | None]:
+    """The user's own text, the shared spans and the shared subject (or None); see the module docstring."""
+    user_lines, shared, fwd = mail_parts(subject, body, cfg)
+    return "\n".join(user_lines).strip(), shared, fwd
 
 
 # ------------------------------------------------------------------ vault ----
 class VaultIndex:
-    """Every ``.md`` note outside hidden folders, symlinked folders and the weekly dir, read once per check; aliases on demand."""
+    """Every ``.md`` note outside hidden folders, symlinked folders and the weekly dir, read once per check; aliases and the
+    private flag on demand. ``targets`` are the notes an instruction may name: under the notes root, the clippings, task and
+    idea folders, readable as evidence (``is_evidence_path``: no daily, weekly or excluded folder), never an agent file."""
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        root = cfg.vault
         weekly = (cfg.vault / cfg.weekly.weekly_dir).resolve()
         self.paths: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(cfg.vault, followlinks=False):
             base = Path(dirpath)
             dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and not (base / d).is_symlink()
                                  and not (base / d).resolve().is_relative_to(weekly))
             self.paths += [base / f for f in sorted(filenames) if f.endswith(".md") and not f.startswith(".")]
+        roots = {Path(cfg.projects_dir).parts[0], cfg.triage.clippings_dir, cfg.triage.tasks_dir, cfg.triage.ideas_dir}
+        bases = [(cfg.vault / r).resolve() for r in roots]
+        self.targets = [p for p in self.paths if any(p.resolve().is_relative_to(b) for b in bases)
+                        and p.stem.casefold() not in PROTECTED_STEMS and is_evidence_path(cfg, p)]
         self._aliases: dict[Path, frozenset[str]] = {}
+        self._private: dict[Path, bool] = {}
         self._pages: list[Page] | None = None
+
+    def _read(self, path: Path) -> None:
+        try:
+            page = Page.read(path)
+            self._aliases[path] = frozenset(norm_name(a) for a in page.get_list("aliases"))
+            self._private[path] = is_private(page)
+        except (PortfolioError, OSError, UnicodeDecodeError):
+            self._aliases[path] = frozenset()
+            self._private[path] = False
 
     def aliases(self, path: Path) -> frozenset[str]:
         if path not in self._aliases:
-            try:
-                self._aliases[path] = frozenset(norm_name(a) for a in Page.read(path).get_list("aliases"))
-            except (PortfolioError, OSError, UnicodeDecodeError):
-                self._aliases[path] = frozenset()
+            self._read(path)
         return self._aliases[path]
+
+    def private(self, path: Path) -> bool:
+        if path not in self._private:
+            self._read(path)
+        return self._private[path]
 
     def pages(self) -> list[Page]:
         if self._pages is None:
@@ -179,6 +251,17 @@ class VaultIndex:
     def under(self, rel: str) -> list[Path]:
         base = (self.cfg.vault / rel).resolve()
         return [p for p in self.paths if p.resolve().is_relative_to(base)]
+
+    def page_keys(self) -> set[str]:
+        """Every name a project or program page answers to: basename, basename without prefix, aliases (``norm_name`` form)."""
+        keys: set[str] = set()
+        for page in self.pages():
+            keys |= {norm_name(page.basename), norm_name(_label(page.basename, _prefixes(self.cfg)))}
+            try:
+                keys |= {norm_name(a) for a in page.get_list("aliases")}
+            except PortfolioError:
+                pass
+        return keys
 
 
 def _label(name: str, prefixes: tuple[str, ...]) -> str:
@@ -192,15 +275,16 @@ def _prefixes(cfg: Config) -> tuple[str, str]:
     return cfg.project_prefix, cfg.program_prefix
 
 
-def page_index(cfg: Config, *, index: VaultIndex | None = None) -> list[dict]:
+def page_index(cfg: Config, *, index: VaultIndex | None = None, capped: bool = True) -> list[dict]:
     """``{name, kind, aliases, status, area, program, goal, watching_for}`` per project or program page; ``private: true``
-    pages left out, archived ones kept with their status. At most ``[interpret].index_chars`` serialised: Watching For lines
-    are trimmed first (longest list first), then goals, then the last pages."""
+    pages and pages in excluded folders left out, archived ones kept with their status. ``capped``: at most
+    ``[interpret].index_chars`` serialised (the pack's copy; validation reads every page): Watching For lines are trimmed first
+    (longest list first), then goals, then the last pages."""
     pages = index.pages() if index else collect_pages(cfg)[0]
     out: list[dict] = []
     for page in pages:
         try:
-            if is_private(page):
+            if is_private(page) or not is_evidence_path(cfg, page.path):
                 continue
             block = project_block(cfg, page.basename) or {}
             out.append({"name": page.basename, "kind": page.get("type"), "aliases": page.get_list("aliases"),
@@ -209,6 +293,8 @@ def page_index(cfg: Config, *, index: VaultIndex | None = None) -> list[dict]:
                         "watching_for": list(block.get("watching_for", []))[:WATCHING_MAX]})
         except PortfolioError:
             continue   # an unreadable page is lint's business; resolve still names it to the user
+    if not capped:
+        return out
     limit = cfg.interpret.index_chars
 
     def size() -> int:
@@ -241,7 +327,7 @@ def nearest_page(word: str, pages: list[dict], *, cutoff: float, margin: float =
     scored = []
     for p in pages:
         names = {norm_name(p["name"]), norm_name(_label(p["name"], prefixes))} | {norm_name(a) for a in p.get("aliases") or []}
-        scored.append((max(difflib.SequenceMatcher(None, key, n).ratio() for n in names if n), p["name"]))
+        scored.append((max((difflib.SequenceMatcher(None, key, n).ratio() for n in names if n), default=0.0), p["name"]))
     scored.sort(key=lambda x: (-x[0], x[1]))
     if not scored or scored[0][0] < cutoff - EPS:
         return None, "none"
@@ -251,18 +337,26 @@ def nearest_page(word: str, pages: list[dict], *, cutoff: float, margin: float =
 
 
 def resolve_route(cfg: Config, name: str, pages: list[dict], *, index: VaultIndex | None = None) -> str | None:
-    """A hub or collection route: a live project or program page through ``nearest_page``, else an exact case-folded basename
-    among ``KB - `` notes and ``Categories/`` pages; None when nothing matches."""
+    """A hub or collection route: a live project or program page through ``nearest_page``; else a ``KB - `` hub by basename,
+    by its name without the prefix (``Startups`` is ``KB - Startups``) or by alias; else a ``Categories/`` page by basename or
+    alias. None when nothing matches."""
     hit, _ = nearest_page(name, pages, cutoff=cfg.interpret.nearest_cutoff, prefixes=_prefixes(cfg))
     if hit:
         status = next((p.get("status") for p in pages if p["name"] == hit), None)
         return None if status in ARCHIVED_STATUSES else hit
-    key = norm_name(name)
+    key = norm_name(norm_text(name))
+    if not key:
+        return None
     index = index or VaultIndex(cfg)
     cats = (cfg.vault / "Categories").resolve()
-    for path in index.paths:
-        if norm_name(path.stem) == key and (path.stem.casefold().startswith("kb - ") or path.resolve().parent == cats):
-            return path.stem
+    hubs = [p for p in index.paths if p.stem.casefold().startswith("kb - ")]
+    collections = [p for p in index.paths if p.resolve().parent == cats]
+    for pool in (hubs, collections):
+        for match in (lambda p: norm_name(p.stem) == key, lambda p: norm_name(_label(p.stem, ("KB - ",))) == key,
+                      lambda p: key in index.aliases(p)):
+            hits = sorted({p.stem for p in pool if match(p)})
+            if len(hits) == 1:
+                return hits[0]
     return None
 
 
@@ -271,15 +365,16 @@ def _words(s: str) -> list[str]:
 
 
 def find_note(cfg: Config, name: str, *, notes: list[str] | None = None, index: VaultIndex | None = None) -> Path | None | list[Path]:
-    """A target note: an exact case-folded basename (or, failing that, alias) match anywhere outside hidden folders and the
-    weekly dir; else the word rule: every content word of ``name`` (three letters or more, stop words dropped) is a word of
-    one task, idea, project or program basename. One path, None, or the list when two or more match. A word-rule match
-    appends ``read "<name>" as <note>`` to ``notes``."""
+    """A target note among ``VaultIndex.targets`` (``private: true`` notes never match): an exact case-folded basename (or,
+    failing that, alias) match; else the word rule: every content word of ``name`` (three letters or more, stop words dropped)
+    is a word of one task, idea, project or program basename. One path, None, or the list when two or more match. A word-rule
+    match appends ``read "<name>" as <note>`` to ``notes``."""
     key = norm_name(norm_text(name))
     if not key:
         return None
     index = index or VaultIndex(cfg)
-    for hits in ([p for p in index.paths if norm_name(p.stem) == key], [p for p in index.paths if key in index.aliases(p)]):
+    for hits in ([p for p in index.targets if norm_name(p.stem) == key], [p for p in index.targets if key in index.aliases(p)]):
+        hits = [p for p in hits if not index.private(p)]
         if len(hits) == 1:
             return hits[0]
         if hits:
@@ -287,8 +382,9 @@ def find_note(cfg: Config, name: str, *, notes: list[str] | None = None, index: 
     words = [w for w in _words(name) if len(w) >= 3 and w not in STOP_WORDS]
     if not words:
         return None
+    targets = set(index.targets)
     pool = index.under(cfg.triage.tasks_dir) + index.under(cfg.triage.ideas_dir) + [p.path for p in index.pages()]
-    hits = list(dict.fromkeys(p for p in pool if set(words) <= set(_words(p.stem))))
+    hits = list(dict.fromkeys(p for p in pool if p in targets and set(words) <= set(_words(p.stem)) and not index.private(p)))
     if len(hits) == 1:
         if notes is not None:
             notes.append(f'read "{norm_text(name)}" as {hits[0].stem}')
@@ -298,11 +394,14 @@ def find_note(cfg: Config, name: str, *, notes: list[str] | None = None, index: 
 
 def open_notes(cfg: Config, *, index: VaultIndex | None = None) -> list[dict]:
     """``{name, type, project}`` for every open task (not done or dropped) and idea (not promoted or dropped), ``private: true``
-    left out; at most ``[interpret].notes_chars`` serialised, the oldest (``created``, else the file date) trimmed first."""
+    and excluded folders left out; at most ``[interpret].notes_chars`` serialised, the oldest (``created``, else the file date)
+    trimmed first."""
     index = index or VaultIndex(cfg)
     rows: list[tuple[str, dict]] = []
     for rel, ntype, closed in ((cfg.triage.tasks_dir, "task", ("done", "dropped")), (cfg.triage.ideas_dir, "idea", ("promoted", "dropped"))):
         for path in index.under(rel):
+            if not is_evidence_path(cfg, path):
+                continue
             try:
                 page = Page.read(path)
                 if page.get("type") != ntype or (page.get("status") or "") in closed or is_private(page):
@@ -329,13 +428,13 @@ def _file_date(path: Path) -> str:
 
 
 def near_notes(cfg: Config, name: str, k: int = 3, *, index: VaultIndex | None = None) -> list[str]:
-    """Up to ``k`` note basenames with a ``difflib`` ratio of 0.6 or more to ``name``, best first, ties by name."""
+    """Up to ``k`` target note basenames with a ``difflib`` ratio of 0.6 or more to ``name``, best first, ties by name."""
     key = norm_text(name).casefold()
     index = index or VaultIndex(cfg)
-    scored = {}
-    for p in index.paths:
+    scored: dict[str, float] = {}
+    for p in index.targets:
         r = difflib.SequenceMatcher(None, key, p.stem.casefold()).ratio()
-        if r >= NEAR_NOTE_CUTOFF - EPS:
+        if r >= NEAR_NOTE_CUTOFF - EPS and not index.private(p):
             scored[p.stem] = max(r, scored.get(p.stem, 0.0))
     return [n for n, _ in sorted(scored.items(), key=lambda x: (-x[1], x[0]))[:k]]
 
@@ -363,7 +462,7 @@ def find_clipping_by_url(cfg: Config, url: str) -> Path | None:
 def _caps(cfg: Config) -> dict:
     return {"max_children": cfg.capture.max_children, "max_points": cfg.capture.max_points, "max_instructions": cfg.interpret.max_instructions,
             "max_tasks": cfg.interpret.max_tasks, "title": TITLE_MAX, "instruction": INSTRUCTION_MAX, "task": TASK_MAX,
-            "remark": REMARK_MAX, "question": QUESTION_MAX}
+            "remark": REMARK_MAX, "question": QUESTION_MAX, "note_name": NOTE_NAME_MAX}
 
 
 def interpret_pack(cfg: Config, subject: str, body: str, attachments: list[str], *, context: dict | None = None) -> dict:
@@ -397,23 +496,42 @@ def plan_subject(cap: dict) -> str:
     return f"{head}: {title}{tag_part}"
 
 
-def _destructive(text: str, note: str | None) -> bool:
-    return bool(DESTRUCTIVE_RX.search(text)) and (bool(note) or bool(PAGE_WORD_RX.search(text)))
+def owned_key(text: str, areas: list[str]) -> str | None:
+    """The owned project key an instruction would set, or None. The key word must sit next to a value or an assignment
+    (``status to paused``, ``milestone: M2``, ``area work``, ``set the program``), within one sentence."""
+    area_words = "|".join(re.escape(a) for a in areas) or "personal|family|work"
+    for rx in (rf"\b(status_since|status|milestone|program|area)\s*(?:to\b|=|:|->)",
+               rf"\b(area)\s+(?:{area_words})\b",
+               r"\b(?:set|change|update|switch)\s+(?:the\s+|its\s+|[\w'-]+(?:'s)?\s+){0,2}(status_since|status|milestone|program|area)\b",
+               r"\b(?:pause|archive|icebox|unpause|reactivate)\s+(?:the\s+)?(?:project|program)\b"):
+        for sentence in re.split(r"[.!?;\n]", text):
+            m = re.search(rx, sentence, re.I)
+            if m:
+                return (m.group(1) if m.lastindex else "status").lower()
+    return None
+
+
+def destructive(text: str, has_note: bool) -> bool:
+    """A page-level delete, remove, rename, move or overwrite: the verb's object is a page word within three words, or the
+    verb (delete, rename, overwrite, erase, trash) points at ``it``/``this`` with a target note named. "Move this under beta" is
+    routing, and "remove the duplicate bullet from the checklist" is an edit inside a note."""
+    return bool(DESTRUCTIVE_RX.search(text)) or (has_note and bool(DESTRUCTIVE_TARGET_RX.search(text)))
 
 
 def ask_for(cap: dict, cfg: Config, *, index: VaultIndex | None = None) -> str | None:
     """The code question for a validated capture, or None: Q4 (an instruction that deletes, removes, renames, moves or
-    overwrites a page, or that sets a project's owned key), Q3 (two notes match), Q1 (no such note) and Q2 (a to-do no page
-    takes), in that order."""
+    overwrites a page, or that sets a project's owned key, read from its text and its ``from``, whatever ``create`` says), Q3
+    (two notes match), Q1 (no such note) and Q2 (a to-do no page takes), in that order."""
     index = index or VaultIndex(cfg)
-    page_names = {p.basename for p in index.pages()}
+    page_keys = index.page_keys()
     for ins in cap.get("instructions") or []:
-        text = ins["text"]
-        if _destructive(text, ins.get("note")):
+        text, said = ins["text"], ins.get("from") or ""
+        note = ins.get("note")
+        if destructive(text, bool(note)) or destructive(said, bool(note)):
             return f'"{text}" would delete or rename a page, which I only do when you do it by hand. Reply with another instruction, or drop.'
-        owned = OWNED_RX.search(text)
-        if owned and (not ins.get("note") or ins["note"] in page_names):
-            return (f'"{text}" would change a project\'s {owned.group(1).lower()}, which only a weekly decision line changes. '
+        key = owned_key(text, cfg.areas) or owned_key(said, cfg.areas)
+        if key and (not note or norm_name(note) in page_keys):
+            return (f'"{text}" would change a project\'s {key}, which only a weekly decision line changes. '
                     "Reply with another instruction, or drop.")
     for ins in cap.get("instructions") or []:
         name = ins.get("note")
@@ -442,6 +560,15 @@ def ask_for(cap: dict, cfg: Config, *, index: VaultIndex | None = None) -> str |
 
 
 # ------------------------------------------------------------ validation ----
+def _content_words(s: str) -> list[str]:
+    return [w for w in _words(URL_RX.sub(" ", s)) if len(w) >= 3 and w not in TIE_STOP_WORDS]
+
+
+def _same_word(a: str, b: str) -> bool:
+    """Two words agree when equal, or when both are five letters or more and share their first five (summarize, summary)."""
+    return a == b or (len(a) >= 5 and len(b) >= 5 and a[:5] == b[:5])
+
+
 class _Check:
     """One plan check: the mail's texts, the vault's pages and notes, the reasons to refuse and what was dropped."""
 
@@ -449,12 +576,15 @@ class _Check:
         self.cfg = cfg
         self.subject, self.body = mail["subject"], mail["body"]
         self.attachments = list(mail["attachments"])
-        self.user, _, self.fwd = user_and_shared(self.subject, self.body, cfg)
+        self.user_lines, _, self.fwd = mail_parts(self.subject, self.body, cfg)
+        self.user = "\n".join(self.user_lines)
+        self.whole_lines = {norm_text(BULLET_RX.sub("", URL_RX.sub(" ", ln), count=1)).casefold() for ln in self.user_lines} - {""}
+        self.prose = any(_words(URL_RX.sub(" ", ln)) for ln in self.user_lines)
         self.mail_text = f"{self.subject}\n{self.body}"
         self.urls = mail_urls(self.subject, self.body)
         self.index = VaultIndex(cfg)
         self.pages, self.findings = collect_pages(cfg)
-        self.page_dicts = page_index(cfg, index=self.index)
+        self.page_dicts = page_index(cfg, index=self.index, capped=False)
         self.reasons: list[str] = []
         self.dropped: list[dict] = []
         self.aliases = {w.casefold(): t for t, words in cfg.triage.type_aliases.items() for w in [t, *words]}
@@ -462,8 +592,8 @@ class _Check:
     def refuse(self, reason: str) -> None:
         self.reasons.append(reason)
 
-    def cite(self, where: str, what: str, frm, *, capture: bool = False) -> bool | None:
-        """True when the element may stay, False when it is dropped as shared, None when the plan is refused."""
+    def where_from(self, where: str, frm) -> str | None:
+        """The class of a cited fragment, or None (and a refusal) when it is empty or not in the mail."""
         if not isinstance(frm, str) or not norm_text(frm):
             self.refuse(f"{where}: empty from")
             return None
@@ -471,21 +601,53 @@ class _Check:
         if cls == "absent":
             self.refuse(f"{where}: from not in the mail: {norm_text(frm)[:80]!r}")
             return None
-        if cls == "user" or (cls == "subject" and capture):
+        return cls
+
+    def own_words(self, where: str, what: str, frm, text: str | None = None) -> bool:
+        """An instruction, task, remark or question: its ``from`` must be the user's own words (else it is dropped as shared), a
+        whole line of them or at least three words, never a bare link; its text's content words must come from that ``from``
+        and any link in it from the mail (else the plan is refused)."""
+        cls = self.where_from(where, frm)
+        if cls is None:
+            return False
+        if cls != "user":
+            self.dropped.append({"what": f'{what} "{norm_text(frm)[:120]}"', "why": "from shared content"})
+            return False
+        bare = norm_text(BULLET_RX.sub("", URL_RX.sub(" ", frm), count=1))
+        if not _words(bare) or (len(_words(bare)) < MIN_CITE_WORDS and bare.casefold() not in self.whole_lines):
+            self.refuse(f"{where}: from must be a whole line of the user's or at least {MIN_CITE_WORDS} words, got {norm_text(frm)[:80]!r}")
+            return False
+        if text is None:
             return True
-        self.dropped.append({"what": f'{what} "{norm_text(frm)[:120]}"', "why": "from shared content"})
-        return False
+        for m in URL_RX.finditer(text):
+            u = clean_url(m.group(0))
+            if u not in self.urls:
+                self.refuse(f"{where}: link not in the mail: {u}")
+                return False
+        if norm_text(text).casefold() != norm_text(frm).casefold():
+            said = _content_words(frm)
+            loose = [w for w in _content_words(text) if not any(_same_word(w, s) for s in said)]
+            if loose:
+                self.refuse(f"{where}: text not tied to its from (not in it: {', '.join(loose[:5])})")
+                return False
+        return True
 
     def question(self, where: str, q) -> str | None:
+        """A model question: null, or ``{"text", "from"}`` with ``from`` the user's own words; never on a mail with no words of the
+        user's beyond links."""
         if q is None:
             return None
-        if not isinstance(q, str) or not q.strip():
-            self.refuse(f"{where}: a question must be a non-empty string or null")
-        elif len(q) > QUESTION_MAX or "\n" in q.strip() or "\r" in q or "[[" in q or URL_RX.search(q):
+        if not isinstance(q, dict) or set(q) != {"text", "from"} or not isinstance(q["text"], str) or not q["text"].strip():
+            self.refuse(f"{where}: a question must be null or an object with text and from")
+            return None
+        text = q["text"]
+        if len(text.strip()) > QUESTION_MAX or "\n" in text.strip() or "\r" in text or "[[" in text or URL_RX.search(text):
             self.refuse(f"{where}: a question is one line of at most {QUESTION_MAX} characters with no link and no '[['")
-        else:
-            return q.strip()
-        return None
+            return None
+        if not self.prose:
+            self.refuse(f"{where}: no question on a mail with no words of the user's")
+            return None
+        return text.strip() if self.own_words(where, "question", q["from"]) else None
 
     def text(self, where: str, value, limit: int, *, empty_ok: bool = False) -> str | None:
         if not isinstance(value, str) or (not value.strip() and not empty_ok):
@@ -514,6 +676,24 @@ class _Check:
             return []
         return [v.strip() for v in vals if v.strip()]
 
+    def title(self, where: str, raw, ctype: str, url: str | None) -> str | None:
+        """A title for the grammar line: one line, no ``#``, ``[[``, ``]]``, ``|`` or link (a link clip may repeat its link), and no
+        leading ``Type, x:`` that would read as another capture."""
+        title = self.text(f"{where} title", raw or "", TITLE_MAX, empty_ok=True)
+        if title is None:
+            return None
+        title = " ".join(title.split())
+        if url and clean_url(title) == url:
+            return title
+        if re.search(r"#|\[\[|\]\]|\|", title) or URL_RX.search(title):
+            self.refuse(f"{where}: a title may not hold '#', '[[', ']]', '|' or a link: {title[:80]!r}")
+            return None
+        t, rest = _match_type(title, self.cfg.triage.type_aliases)
+        if t is not None and rest.lstrip()[:1] in (",", ":"):
+            self.refuse(f"{where}: a title may not start like a capture line: {title[:80]!r}")
+            return None
+        return title
+
     def project(self, name: str, notes: list[str]) -> str | None:
         label = _label(name, _prefixes(self.cfg))
         r = resolve(name, self.cfg, (self.pages, self.findings))
@@ -540,6 +720,32 @@ class _Check:
             notes.append(f"project '{norm_text(name)}' read as {_label(hit, _prefixes(self.cfg))}")
         return hit
 
+    def instruction(self, w: str, ins, notes: list[str]) -> dict | None:
+        if not isinstance(ins, dict) or set(ins) - INSTRUCTION_KEYS:
+            self.refuse(f"{w} must be an object with text, note, create and from")
+            return None
+        text = self.text(w, ins.get("text"), INSTRUCTION_MAX)
+        note, create = ins.get("note"), ins.get("create", False)
+        if text is None:
+            return None
+        if (note is not None and (not isinstance(note, str) or not note.strip())) or not isinstance(create, bool):
+            self.refuse(f"{w}: note must be a name or null, create true or false")
+            return None
+        if note is not None and (len(note.strip()) > NOTE_NAME_MAX or CONTROL_RX.search(note)
+                                 or (create and CREATE_BAD_RX.search(note))):
+            self.refuse(f"{w}: a note name is one line of at most {NOTE_NAME_MAX} characters"
+                        + (", and a new note's name holds no / \\ .. # | ( ) [ ]" if create else ""))
+            return None
+        if create and not note:
+            self.refuse(f"{w}: create needs the new note's name")
+            return None
+        if not self.own_words(w, "instruction", ins.get("from"), text):
+            return None
+        if note and not create:
+            hit = find_note(self.cfg, note, notes=notes, index=self.index)
+            note = hit.stem if isinstance(hit, Path) else note
+        return {"text": text, "note": norm_text(note) if note else None, "create": create, "from": norm_text(ins["from"])}
+
     def capture(self, n: int, raw) -> dict | None:
         where = f"capture {n}"
         if not isinstance(raw, dict):
@@ -549,28 +755,29 @@ class _Check:
         if unknown:
             self.refuse(f"{where} has unknown keys: {', '.join(sorted(unknown))}")
             return None
-        ok = self.cite(where, "capture", raw.get("from"), capture=True)
-        if not ok:
-            return None
-        ctype = self.aliases.get(str(raw.get("type") or "").strip().casefold()) if isinstance(raw.get("type"), str) else None
+        ctype = self.aliases.get(raw["type"].strip().casefold()) if isinstance(raw.get("type"), str) else None
         if ctype is None:
             self.refuse(f"{where}: unknown type {raw.get('type')!r}")
+            return None
+        cls = self.where_from(where, raw.get("from"))
+        if cls is None:
+            return None
+        if cls == "shared" and ctype not in FILED_FROM_SHARED:
+            self.dropped.append({"what": f'capture "{norm_text(raw["from"])[:120]}"', "why": "from shared content"})
             return None
         notes: list[str] = []
         url = raw.get("url")
         if url is not None:
-            if not isinstance(url, str) or not URL_RX.fullmatch(url.strip()):
+            if not isinstance(url, str) or not URL_RX.fullmatch(url.strip()) or not is_link(clean_url(url.strip())):
                 self.refuse(f"{where}: url must be a link or null")
                 return None
             url = clean_url(url.strip())
             if url not in self.urls:
                 self.refuse(f"url not in the mail: {url}")
                 return None
-        title = raw.get("title") or ""
-        title = self.text(f"{where} title", title, TITLE_MAX, empty_ok=True)
+        title = self.title(where, raw.get("title"), ctype, url)
         if title is None:
             return None
-        title = " ".join(title.split())
         attachments = self.strings(f"{where} attachments", raw.get("attachments"))
         for a in attachments:
             if a not in self.attachments:
@@ -600,26 +807,8 @@ class _Check:
                 notes.append(f"'{t}' is not a tag")
             elif t not in tags:
                 tags.append(t)
-        instructions = []
-        for i, ins in enumerate(self.items(f"{where} instructions", raw.get("instructions"), self.cfg.interpret.max_instructions), 1):
-            w = f"{where} instruction {i}"
-            if not isinstance(ins, dict) or set(ins) - INSTRUCTION_KEYS:
-                self.refuse(f"{w} must be an object with text, note, create and from")
-                continue
-            text = self.text(w, ins.get("text"), INSTRUCTION_MAX)
-            note, create = ins.get("note"), ins.get("create", False)
-            if text is None:
-                continue
-            if note is not None and (not isinstance(note, str) or not note.strip()) or not isinstance(create, bool):
-                self.refuse(f"{w}: note must be a name or null, create true or false")
-                continue
-            kept = self.cite(w, "instruction", ins.get("from"))
-            if not kept:
-                continue
-            if note and not create:
-                hit = find_note(self.cfg, note, notes=notes, index=self.index)
-                note = hit.stem if isinstance(hit, Path) else norm_text(note)
-            instructions.append({"text": text, "note": norm_text(note) if note else None, "create": create})
+        instructions = [x for x in (self.instruction(f"{where} instruction {i}", ins, notes) for i, ins in
+                                    enumerate(self.items(f"{where} instructions", raw.get("instructions"), self.cfg.interpret.max_instructions), 1)) if x]
         tasks = []
         for i, task in enumerate(self.items(f"{where} tasks", raw.get("tasks"), self.cfg.interpret.max_tasks), 1):
             w = f"{where} task {i}"
@@ -627,7 +816,7 @@ class _Check:
                 self.refuse(f"{w} must be an object with text and from")
                 continue
             text = self.text(w, task.get("text"), TASK_MAX)
-            if text is not None and self.cite(w, "task", task.get("from")):
+            if text is not None and self.own_words(w, "task", task.get("from"), text):
                 tasks.append({"text": text})
         remarks = []
         for i, rem in enumerate(self.items(f"{where} remarks", raw.get("remarks"), self.cfg.capture.max_points), 1):
@@ -641,7 +830,7 @@ class _Check:
             if norm_text(text) != norm_text(rem.get("from") if isinstance(rem.get("from"), str) else ""):
                 self.refuse(f"{w}: a remark's text must be its from, verbatim")
                 continue
-            if self.cite(w, "remark", rem.get("from")):
+            if self.own_words(w, "remark", rem.get("from")):
                 remarks.append({"text": text})
         content = []
         for i, part in enumerate(self.items(f"{where} content", raw.get("content"), self.cfg.capture.max_points), 1):
@@ -649,10 +838,8 @@ class _Check:
             if not isinstance(part, dict) or set(part) != {"from"} or not isinstance(part["from"], str) or not norm_text(part["from"]):
                 self.refuse(f"{w} must be an object with a from")
                 continue
-            if classify_from(part["from"], self.user, self.mail_text, self.fwd) == "absent":
-                self.refuse(f"{w}: from not in the mail: {norm_text(part['from'])[:80]!r}")
-                continue
-            content.append({"text": part["from"].strip()})
+            if self.where_from(w, part["from"]) is not None:
+                content.append({"text": part["from"].strip()})
         ask = self.question(f"{where} ask", raw.get("ask"))
         cap = {"type": ctype, "url": url, "title": title, "title_hint": title if url and ctype == "clip" else None,
                "projects": projects, "project": projects[0] if projects else None, "routes": routes, "tags": tags,
@@ -662,10 +849,24 @@ class _Check:
             hit = find_clipping_by_url(self.cfg, url)
             cap["existing"] = hit.stem if hit else None
         cap["subject"] = plan_subject(cap)
+        if not self.routes_back(where, cap):
+            return None
         code_ask = ask_for(cap, self.cfg, index=self.index)
         if code_ask:
             cap["ask"] = code_ask
         return cap
+
+    def routes_back(self, where: str, cap: dict) -> bool:
+        """The stored grammar line must route to exactly the validated type, link, tags and project."""
+        att = cap["attachments"][0] if cap["attachments"] else None
+        r = route(cap["subject"], "", self.cfg, has_attachment=att is not None, attachment_name=att)
+        project = resolve(r.scope, self.cfg, (self.pages, self.findings)).page if r.scope else None
+        url = cap["url"] if cap["url"] and cap["url"] in cap["subject"] else None
+        got, want = (r.type, r.url, list(r.tags), project), (cap["type"], url, cap["tags"], cap["project"])
+        if got != want:
+            self.refuse(f"{where}: the line {cap['subject']!r} reads back as {got}, not {want}")
+            return False
+        return True
 
 
 def check_plan(pack: dict, answer: dict, cfg: Config) -> dict:

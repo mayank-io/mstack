@@ -430,15 +430,24 @@ def _body_lines(body: str, aliases: dict[str, list[str]], *, forwarded_subject: 
     Outlook ``____`` separator cuts the body as a quote, or starts the forwarded text when the subject carried Fwd; a
     forwarded-mail marker cuts it and the rest belongs to child 1 as its body; a signature (``-- ``, ``Sent from my …``) is
     skipped up to the next marker, so a forward below an iPhone signature survives; trailing sign-offs go."""
+    idx, forwarded = body_kept(body, forwarded_subject=forwarded_subject)
     lines = clean_body(body, signature=False).split("\n")
+    kept = [lines[i] for i in idx]
+    return (_strip_signoff(kept, aliases) if signoff else kept), forwarded
+
+
+def body_kept(body: str, *, forwarded_subject: bool = False, cleaned: bool = False) -> tuple[list[int], str]:
+    """``_body_lines`` as indices: which lines of ``clean_body(body, signature=False)`` are the user's (sign-offs not removed), and
+    the forwarded text. ``cleaned``: the caller has already cleaned the body line by line, so the indices are its lines'."""
+    lines = (body if cleaned else clean_body(body, signature=False)).split("\n")
     forwarded = ""
-    kept: list[str] = []
+    kept: list[int] = []
     i = 0
     while i < len(lines):
         ln = lines[i]
         st = ln.strip()
         if not st:
-            kept.append(ln)
+            kept.append(i)
             i += 1
             continue
         if SIGNATURE_RX.match(st):   # skip the signature block to the next marker; nothing in it is the user's text
@@ -464,9 +473,9 @@ def _body_lines(body: str, aliases: dict[str, list[str]], *, forwarded_subject: 
                 i = nxt_i   # the quote is marked: drop the header, the loop drops the > lines, what follows is the user's
                 continue
             break   # an unmarked quote: nothing below is the user's
-        kept.append(ln)
+        kept.append(i)
         i += 1
-    return (_strip_signoff(kept, aliases) if signoff else kept), forwarded
+    return kept, forwarded
 
 
 def _card_url(line: str) -> str | None:
@@ -517,8 +526,9 @@ def strip_link_cards(body: str, aliases: dict[str, list[str]]) -> str:
 
 
 def link_cards(body: str, aliases: dict[str, list[str]]) -> tuple[list[str], set[int], list[tuple[int, int, int]]]:
-    """The body's lines, the indices ``strip_link_cards`` removes, and each bound card as ``(run start, first copy of the link,
-    host line)``, so a caller can fence the card's preview text that ``strip_link_cards`` keeps."""
+    """The body's lines, the indices ``strip_link_cards`` removes, and each card as ``(run start, first copy of the link, host
+    line)``, so a caller can fence the card's preview text that ``strip_link_cards`` keeps. A card whose link and host line have a
+    capture-shaped line between them is listed too (that line may be the card's own text), though nothing of it is removed."""
     lines = (body or "").replace("\r\n", "\n").split("\n")
     drop: set[int] = set()
     cards: list[tuple[int, int, int]] = []
@@ -539,7 +549,8 @@ def link_cards(body: str, aliases: dict[str, list[str]]) -> tuple[list[str], set
             if j is None or _card_host(links[j]) != _canon_host(word) or not _card_host(links[j]):
                 continue
             if any(not links[m] and _grammar_line(lines[m].strip(), aliases) is not None for m in range(j + 1, k)):
-                continue   # a capture line between: the host line is not this link's card
+                cards.append((start, j, k))   # a capture line between: the parser leaves the run alone, the fence still covers it
+                continue
             first = j   # walk back over this link's own card: its copies and its metadata, never across another link or other text
             while first - 1 >= start and (links[first - 1] == links[j] or CARD_META_RX.search(lines[first - 1])):
                 first -= 1
@@ -1068,6 +1079,17 @@ def _clean_surrogates(s: str) -> str:
     return s.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
+def _clean_tree(v):
+    """``_clean_surrogates`` through lists and objects: JSON read or printed carries no lone surrogate."""
+    if isinstance(v, str):
+        return _clean_surrogates(v)
+    if isinstance(v, list):
+        return [_clean_tree(x) for x in v]
+    if isinstance(v, dict):
+        return {_clean_tree(k): _clean_tree(x) for k, x in v.items()}
+    return v
+
+
 def _read_body(args: argparse.Namespace) -> str:
     if args.body_file is None:
         return ""
@@ -1082,7 +1104,7 @@ def _read_body(args: argparse.Namespace) -> str:
 def _read_json(path: str, label: str, code: int):
     """A JSON file the caller wrote; unreadable or not JSON is exit ``code`` (8 for the model's answer: a refusal, not a fault)."""
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return _clean_tree(json.loads(Path(path).read_text(encoding="utf-8")))
     except OSError as e:
         raise PortfolioError(2, f"cannot read {label}: {e}")
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -1127,8 +1149,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     for k, v in vars(args).items():   # every string argument: a lone surrogate must never reach a UTF-8 write
-        if isinstance(v, str):
-            setattr(args, k, _clean_surrogates(v))
+        if isinstance(v, (str, list)):
+            setattr(args, k, _clean_tree(v))
     try:
         cfg = load_config(args.config)
         if args.cmd == "parse":
@@ -1177,7 +1199,7 @@ def main(argv: list[str] | None = None) -> int:
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", today):
                 raise PortfolioError(2, f"--today must be YYYY-MM-DD, got {today!r}")
             out = {"line": log(cfg, args.kind, args.note, args.target, args.item, args.by, today=today, held_reason=args.held), "date": today}
-        json.dump(out, sys.stdout, ensure_ascii=False)
+        json.dump(_clean_tree(out), sys.stdout, ensure_ascii=False)
         sys.stdout.write("\n")
         return 0
     except PortfolioError as e:
