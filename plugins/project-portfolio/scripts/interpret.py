@@ -86,12 +86,27 @@ def _inflections(verbs: str) -> str:
 
 
 # verbs that destroy or replace what a page holds; "clear out" and "replace the contents of" are caught by clear and replace
-NOTE_VERBS = _inflections("delete remove rename overwrite erase trash wipe clear empty replace purge discard")
+NOTE_VERBS = (_inflections("delete remove rename overwrite erase trash wipe clear empty replace purge discard destroy nuke drop scrap kill "
+                           "ditch axe zap cut strip obliterate eliminate dump toss junk shred scrub demolish blank reset truncate bin")
+              + "|deletions|deletion|removals|removal|erasures|erasure|replacements|replacement|get rid of|got rid of|getting rid of"
+              + "|(?:" + _inflections("throw").replace("throwed", "threw|thrown") + r")(?=\s+(?:away|out)\b)")
+# a clause that touches a target note or names a page acts only through these verbs (inflections allowed); "mark" only to mark done
+SAFE_VERBS = frozenset(_inflections("add append link tag summarize summarise extract pull file put copy note list highlight compare quote "
+                                    "mark tick check attach include keep save star flag review read translate transcribe outline").split("|"))
+SAFE_DONE_RX = re.compile(r"\b(?:done|complete|completed|finished|read)\b", re.I)
+# words a clause may open with when it is a remark, not an act ("it's great", "worth a read")
+OPENERS = frozenset("""this it its it's that these those the a an my our here there great good nice cool interesting useful worth very
+really fyi love wow so see re about for i we tl""".split())
+FILLERS = frozenset("please pls kindly just also then and can could would will you i i'd we need want like to".split())
+# Cyrillic and Greek letters that read as Latin ones
+LOOKALIKES = str.maketrans("аеорсухіјѕԁӏкмнтвАВЕКМНОРСТХІЈЅαορενтκιΑΒΕΖΗΙΚΜΝΟΡΤΥΧ",
+                           "aeopcyxijsdlkmhtbABEKMHOPCTXIJSaopevtkiABEZHIKMNOPTYX")
 NOTE_DESTRUCTIVE_RX = re.compile(rf"\b(?:{NOTE_VERBS})\b", re.I)
 # a subject over a bare link that opens with an action verb and points at the link ("summarize this", "add it to my checklist") is
 # the user's ask, not a page title; what it can ask is still bounded by the destructive, owned-key and target-note checks
 ASKS_ABOUT_IT_RX = re.compile(r"^\s*(?:please\s+)?(?:" + "|".join(sorted(ACTION_VERBS)) + r")\b(?=.*\b(?:this|it)\b)", re.I)
 ROUTING_RX = re.compile(r"^\s*(?:please\s+)?(?:move|put|file)\s+(?:it|this|that)\s+(?:to|under|into|in)\b", re.I)
+ROUTING_ANY_RX = re.compile(r"\b(?:move|put|file)\s+(?:it|this|that)\s+(?:to|under|into|in)\b", re.I)
 IMAGE_GAP = 2      # lines a card's preview may hold between its [image: …] line and its link
 EPS = 1e-9         # difflib ratios are exact fractions; this keeps an inclusive threshold inclusive in floating point
 STOP_WORDS = frozenset({"task", "note", "idea", "page", "the", "my", "this", "that"})
@@ -104,10 +119,12 @@ WORD_RX = re.compile(r"[^\W_]+")
 FWD_RX = re.compile(r"\s*fwd?\s*:", re.I)
 PAGE_WORDS = r"(?:page|note|file|task|idea|project|program|clipping|hub|lesson)s?"
 DESTRUCTIVE_RX = re.compile(rf"\b(?:{NOTE_VERBS}|{_inflections('move')})\s+(?:[\w'-]+\s+){{0,3}}?" + PAGE_WORDS + r"\b", re.I)
-DESTRUCTIVE_TARGET_RX = re.compile(rf"\b(?:{_inflections('delete rename overwrite erase trash wipe clear empty replace purge discard')})"
-                                   r"\s+(?:it|this|that|them)\b", re.I)
-# a destructive verb's object, up to the first preposition: "rename Alpha to Omega" names Alpha
-NAMED_OBJECT_RX = re.compile(rf"\b(?:{NOTE_VERBS})\s+(?:out\s+)?((?:(?!(?:to|with|from|into|onto|as|in|on|by|for)\b)[^\s,;.!?]+\s*){{1,8}})", re.I)
+DESTRUCTIVE_TARGET_RX = re.compile(rf"\b(?:{_inflections('delete rename overwrite erase trash wipe clear empty replace purge discard')}"
+                                   r"|deletion|removal|erasure|replacement)\s+(?:of\s+)?(?:it|this|that|them)\b", re.I)
+# a verb's object, up to the first preposition: "rename Alpha to Omega" and "move Alpha to Archived" name Alpha
+OBJECT = r"\s+(?:out\s+)?((?:(?!(?:to|with|from|into|onto|as|in|on|by|for|under|until|till)\b)[^\s,;.!?]+\s*){1,8})"
+NAMED_OBJECT_RX = re.compile(rf"\b(?:{NOTE_VERBS}|{_inflections('move')})" + OBJECT, re.I)
+STATUS_OBJECT_RX = re.compile(rf"\b(?:{_inflections('pause archive icebox unpause reactivate')})" + OBJECT, re.I)
 CLAUSE_RX = re.compile(r"\s*(?:[,;.!?\n&]|\band\b|\bthen\b|\balso\b)\s*", re.I)
 # content words a reworded instruction may add although the user never wrote them: what it is about, not what to do
 GENERIC_WORDS = frozenset("article post paper thread video page link note piece it this that them the a an my our key main points "
@@ -127,6 +144,13 @@ class PlanError(PortfolioError):
 
 
 # ------------------------------------------------------------------- text ----
+def fold_text(s: str) -> str:
+    """What the destructive and owned-key checks read: NFKC, format characters (zero-width and the like) dropped, Cyrillic and
+    Greek lookalikes read as Latin letters."""
+    s = unicodedata.normalize("NFKC", s or "")
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Cf").translate(LOOKALIKES)
+
+
 def norm_text(s: str) -> str:
     """NFC, curly quotes straightened, whitespace runs collapsed to one space, stripped."""
     return " ".join(unicodedata.normalize("NFC", s or "").translate(QUOTES).split())
@@ -230,9 +254,12 @@ def mail_parts(subject: str, body: str, cfg: Config) -> tuple[list[str], list[st
     links_only = bool(mail_urls("", body)) and all(_card_url(ln) or SIGNOFF_RX.match(ln.strip()) or NAME_LINE_RX.match(ln.strip())
                                                    for ln in user_lines if ln.strip())
     card_lines = {norm_text(lines[k]).casefold() for s in spans for k in s} - {""}
-    subject_shared = forwarded or (_grammar_line(bare_subject, aliases) is None
-                                   and ((links_only and not ASKS_ABOUT_IT_RX.match(bare_subject)) or norm_text(bare_subject).casefold() in card_lines
-                                        or any(verbatim_in(bare_subject, s) for s in shared)))
+    grammar = _grammar_line(bare_subject, aliases)
+    in_shared = bool(bare_subject) and (norm_text(bare_subject).casefold() in card_lines or any(verbatim_in(bare_subject, s) for s in shared))
+    # over a bare link a scopeless non-clip grammar subject is a share sheet's page title, as the parser reads it (g21)
+    share_title = links_only and grammar is not None and grammar.type != "clip" and grammar.scope is None
+    subject_shared = (forwarded or in_shared or share_title
+                      or (grammar is None and links_only and not ASKS_ABOUT_IT_RX.match(bare_subject)))
     if subject.strip() and not subject_shared:
         user_lines.insert(0, subject.strip())
     return user_lines, shared, (bare_subject or None) if subject_shared else None
@@ -273,9 +300,9 @@ class VaultIndex:
             page = Page.read(path)
             self._aliases[path] = frozenset(norm_name(a) for a in page.get_list("aliases"))
             self._private[path] = is_private(page)
-        except (PortfolioError, OSError, UnicodeDecodeError):
+        except (PortfolioError, OSError, UnicodeDecodeError):   # unreadable frontmatter: treated as private, never a target
             self._aliases[path] = frozenset()
-            self._private[path] = False
+            self._private[path] = True
 
     def aliases(self, path: Path) -> frozenset[str]:
         if path not in self._aliases:
@@ -338,7 +365,7 @@ def page_index(cfg: Config, *, index: VaultIndex | None = None, capped: bool = T
     out: list[dict] = []
     for page in pages:
         try:
-            if is_private(page) or not is_evidence_path(cfg, page.path):
+            if is_private(page) or not is_evidence_path(cfg, page.path) or page.path.stem.casefold() in PROTECTED_STEMS:
                 continue
             block = project_block(cfg, page.basename) or {}
             out.append({"name": page.basename, "kind": page.get("type"), "aliases": page.get_list("aliases"),
@@ -403,8 +430,9 @@ def resolve_route(cfg: Config, name: str, pages: list[dict], *, index: VaultInde
         return None
     index = index or VaultIndex(cfg)
     cats = (cfg.vault / "Categories").resolve()
-    hubs = [p for p in index.paths if p.stem.casefold().startswith("kb - ")]
-    collections = [p for p in index.paths if p.resolve().parent == cats]
+    usable = [p for p in index.paths if p.stem.casefold() not in PROTECTED_STEMS and is_evidence_path(cfg, p) and not index.private(p)]
+    hubs = [p for p in usable if p.stem.casefold().startswith("kb - ")]
+    collections = [p for p in usable if p.resolve().parent == cats]
     for pool in (hubs, collections):
         for match in (lambda p: norm_name(p.stem) == key, lambda p: norm_name(_label(p.stem, ("KB - ",))) == key,
                       lambda p: key in index.aliases(p)):
@@ -565,9 +593,9 @@ def owned_key(text: str, areas: list[str]) -> str | None:
     return None
 
 
-def _names_page(clause: str, names: frozenset[str]) -> bool:
-    """A destructive verb's object, or any run of its words, is the name of a note or page ("rename Alpha to Omega")."""
-    for m in NAMED_OBJECT_RX.finditer(clause):
+def _names_page(clause: str, names: frozenset[str], rx: re.Pattern = NAMED_OBJECT_RX) -> bool:
+    """A verb's object, or any run of its words, is the name of a note or page ("rename Alpha to Omega")."""
+    for m in rx.finditer(clause):
         words = m.group(1).split()
         for i in range(len(words)):
             for j in range(i + 1, len(words) + 1):
@@ -579,12 +607,59 @@ def _names_page(clause: str, names: frozenset[str]) -> bool:
     return False
 
 
+def _clauses(text: str) -> list[str]:
+    """The text split at , ; . ! ? & and the line end and at and, then, also; a one-word clause ("delete") is joined to the next."""
+    out: list[str] = []
+    carry = ""
+    for c in CLAUSE_RX.split(text):
+        c = f"{carry} {c}".strip() if carry else c.strip()
+        if not c:
+            continue
+        if len(c.split()) == 1:
+            carry = c
+            continue
+        out.append(c)
+        carry = ""
+    if carry:
+        out.append(carry)
+    return out
+
+
+def _names_any(clause: str, names: frozenset[str]) -> bool:
+    """Some run of the clause's words (up to eight) is the name of a note or page."""
+    words = clause.split()
+    for i in range(len(words)):
+        for j in range(i + 1, min(len(words), i + 8) + 1):
+            if all(w.casefold() in GENERIC_WORDS or w.casefold() in TIE_STOP_WORDS for w in words[i:j]):
+                continue
+            if norm_name(" ".join(words[i:j]).strip(",;:.!?\"'")) in names:
+                return True
+    return False
+
+
+def _safe_clause(clause: str) -> bool:
+    """A clause acts only through a non-destructive verb (or is a remark opening with "it's", "worth", …)."""
+    words = [w.casefold() for w in re.findall(r"[^\W_]+(?:'[^\W_]+)?", clause)]
+    while words and words[0] in FILLERS:
+        words.pop(0)
+    if not words:
+        return True
+    if words[0] == "mark":
+        return bool(SAFE_DONE_RX.search(clause))
+    return words[0] in SAFE_VERBS or words[0] in OPENERS
+
+
 def destructive(text: str, has_note: bool, names: frozenset[str] = frozenset()) -> bool:
     """A page-level delete, remove, rename, move, overwrite, wipe, clear, empty, replace, purge or discard, read clause by
     clause (split at , ; . ! ? and, then, also): the verb's object is a page word within three words, the verb points at
     ``it``/``this``, the object names a note or page in ``names``, or, with a target note named, any such verb. A clause that
-    opens "move/put/file this to/under/into/in" is routing: only what follows that opening is read."""
-    for clause in CLAUSE_RX.split(text):
+    opens "move/put/file this to/under/into/in" is routing: only what follows that opening is read. The whole text, with
+    every routing opening taken out, is read too, so a split ("delete, and then also the Widget note") hides no object.
+    Then the safe-verb gate: a clause of an instruction with a target note, or one that names a note or page, asks unless it
+    opens with a non-destructive verb (add, append, summarize, …) or is a remark. Read after ``fold_text``."""
+    text = fold_text(text)
+    whole = CLAUSE_RX.sub(" ", ROUTING_ANY_RX.sub(" ", text))
+    for k, clause in enumerate([whole, *_clauses(text)]):
         m = ROUTING_RX.match(clause)
         if m:
             clause = clause[m.end():]
@@ -593,24 +668,28 @@ def destructive(text: str, has_note: bool, names: frozenset[str] = frozenset()) 
         if (DESTRUCTIVE_RX.search(clause) or DESTRUCTIVE_TARGET_RX.search(clause) or (has_note and NOTE_DESTRUCTIVE_RX.search(clause))
                 or (names and _names_page(clause, names))):
             return True
+        if k and not m and (has_note or (names and _names_any(clause, names))) and not _safe_clause(clause):
+            return True
     return False
 
 
 def ask_for(cap: dict, cfg: Config, *, index: VaultIndex | None = None) -> str | None:
-    """The code question for a validated capture, or None: Q4 (an instruction that deletes, removes, renames, moves or
-    overwrites a page, or that sets a project's owned key, read from its text and its ``from``, whatever ``create`` says), Q3
+    """The code question for a validated capture, or None: Q4 (an instruction that sets a project's owned key or names a project
+    with a status verb, or one ``destructive`` reads as deleting, renaming, moving or overwriting a page, read from its text
+    and its ``from``, whatever ``create`` says), Q3
     (two notes match), Q1 (no such note) and Q2 (a to-do no page takes), in that order."""
     index = index or VaultIndex(cfg)
     page_keys, names = index.page_keys(), index.names()
     for ins in cap.get("instructions") or []:
         text, said = ins["text"], ins.get("from") or ""
         note = ins.get("note")
+        key = owned_key(fold_text(text), cfg.areas) or owned_key(fold_text(said), cfg.areas)
+        named_status = not key and any(_names_page(c, frozenset(page_keys), STATUS_OBJECT_RX) for t in (text, said) for c in _clauses(fold_text(t)))
+        if named_status or (key and (not note or norm_name(note) in page_keys)):   # "archive Alpha", "pause Beta": a named project's status
+            return (f'"{text}" would change a project\'s {key or "status"}, which only a weekly decision line changes. '
+                    "Reply with another instruction, or drop.")
         if destructive(text, bool(note), names) or destructive(said, bool(note), names):
             return f'"{text}" would delete or rename a page, which I only do when you do it by hand. Reply with another instruction, or drop.'
-        key = owned_key(text, cfg.areas) or owned_key(said, cfg.areas)
-        if key and (not note or norm_name(note) in page_keys):
-            return (f'"{text}" would change a project\'s {key}, which only a weekly decision line changes. '
-                    "Reply with another instruction, or drop.")
     for ins in cap.get("instructions") or []:
         name = ins.get("note")
         if not name or ins.get("create"):
@@ -752,8 +831,9 @@ class _Check:
                 return False
         if norm_text(text).casefold() != norm_text(frm).casefold():
             said = {_stem(w) for w in _content_words(frm)}
-            own = said | {_stem(w) for w in _content_words(f"{self.user}\n{also}")}
-            loose = [w for w in _content_words(text) if not _generic(w) and _stem(w) not in (said if _is_verb(w) else own)]
+            named = {_stem(w) for w in _content_words(also)}
+            own = said | named | {_stem(w) for w in _content_words(self.user)}
+            loose = [w for w in _content_words(text) if not _generic(w) and _stem(w) not in ((said | named) if _is_verb(w) else own)]
             if loose:
                 self.refuse(f"{where}: text not tied to its from (not in it: {', '.join(loose[:5])})")
                 return False
@@ -831,6 +911,9 @@ class _Check:
     def project(self, name: str, notes: list[str]) -> str | None:
         label = _label(name, _prefixes(self.cfg))
         r = resolve(name, self.cfg, (self.pages, self.findings))
+        if r.page and r.page not in {p["name"] for p in self.page_dicts}:
+            notes.append(f"project '{norm_text(name)}' not used: the page is private or excluded")
+            return None
         if r.page:
             return r.page
         if r.kind == "area":
@@ -876,14 +959,20 @@ class _Check:
         frm = ins.get("from")
         said = {_stem(x) for x in _content_words(frm)} if isinstance(frm, str) else set()
         named = [_stem(x) for x in _content_words(note or "") if not _generic(x) and x not in STOP_WORDS]
-        unmatched = bool(note) and not any(x in said for x in named)
+        if note and not named:   # a short or generic name ("Q4", "AI"): its words as written must be the user's
+            spoken = {x.casefold() for x in _words(frm)} if isinstance(frm, str) else set()
+            unmatched = not _words(note) or not all(x.casefold() in spoken for x in _words(note))
+            whole = not unmatched
+        else:
+            unmatched = bool(note) and not any(x in said for x in named)
+            whole = all(x in said for x in named)
         also = ""
-        if note and not create and not unmatched:   # a reworded text may use the full name of the note the user named
+        if note and not create and not unmatched:   # a reworded text may use the full name of the vault note the user named
             hit = find_note(self.cfg, note, index=self.index)
-            also = hit.stem if isinstance(hit, Path) else note
+            also = hit.stem if isinstance(hit, Path) else ""
         if not self.own_words(w, "instruction", frm, text, also=also):
             return None
-        if create and (unmatched or not all(x in said for x in named)):
+        if create and (unmatched or not whole):
             self.refuse(f"{w}: a new note's name must be words the user wrote, got {norm_text(note)!r}")
             return None
         if create and not CREATE_VERB_RX.search(ins["from"]):
