@@ -1,0 +1,36 @@
+{
+ "subject": "Notes, Widgets: Add to launch checklist",
+ "body": "https://x.com/founder/status/2",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "clip",
+    "url": "https://x.com/founder/status/2",
+    "title": "Widget grants",
+    "projects": [],
+    "routes": [
+     "KB - Widgets"
+    ],
+    "tags": [],
+    "attachments": [],
+    "from": "https://x.com/founder/status/2",
+    "instructions": [
+     {
+      "text": "add this to the launch checklist",
+      "note": "launch checklist",
+      "create": false,
+      "from": "Add to launch checklist"
+     }
+    ],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

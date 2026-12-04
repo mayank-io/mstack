@@ -1,0 +1,131 @@
+{
+ "subject": "Ideas for alpha",
+ "body": "Idea, alpha: one\nIdea, alpha: two\nIdea, alpha: three\nIdea, alpha: four\nIdea, alpha: five\nIdea, alpha: six\nIdea, alpha: seven",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "idea",
+    "url": null,
+    "title": "one",
+    "projects": [
+     "Project - Alpha"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Idea, alpha: one",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   },
+   {
+    "type": "idea",
+    "url": null,
+    "title": "two",
+    "projects": [
+     "Project - Alpha"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Idea, alpha: two",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   },
+   {
+    "type": "idea",
+    "url": null,
+    "title": "three",
+    "projects": [
+     "Project - Alpha"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Idea, alpha: three",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   },
+   {
+    "type": "idea",
+    "url": null,
+    "title": "four",
+    "projects": [
+     "Project - Alpha"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Idea, alpha: four",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   },
+   {
+    "type": "idea",
+    "url": null,
+    "title": "five",
+    "projects": [
+     "Project - Alpha"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Idea, alpha: five",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   },
+   {
+    "type": "idea",
+    "url": null,
+    "title": "six",
+    "projects": [
+     "Project - Alpha"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Idea, alpha: six",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   },
+   {
+    "type": "idea",
+    "url": null,
+    "title": "seven",
+    "projects": [
+     "Project - Alpha"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Idea, alpha: seven",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

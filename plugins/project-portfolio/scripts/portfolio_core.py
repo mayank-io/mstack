@@ -51,6 +51,9 @@ CAPTURE_DEFAULTS = {"max_children": 6, "max_points": 20, "digest": "off",
 CAPTURE_INT_KEYS = ("max_children", "max_points")
 CAPTURE_CEILINGS = {"max_children": 50, "max_points": 200}   # a receipt must stay readable; digest is read from phase 8d on
 CAPTURE_DIGEST_VALUES = ("off", "daily")
+# [interpret] is optional: the capture interpreter's switch and bounds. Off by default; the live config turns it on.
+INTERPRET_DEFAULTS = {"mode": "off", "max_instructions": 5, "max_tasks": 10, "nearest_cutoff": 0.80, "index_chars": 24000, "notes_chars": 32000}
+INTERPRET_MODES = ("off", "shadow", "on")
 # [lessons], [ideas] and [structure] are optional (M4): lesson promotion targets, idea Why drafting, the structure signals.
 LESSONS_DEFAULTS = {
     "memory_dir": "",                 # absolute, not a symlink; empty: the memory target is not applied
@@ -183,6 +186,16 @@ class CaptureConfig:
 
 
 @dataclass
+class InterpretConfig:
+    mode: str
+    max_instructions: int
+    max_tasks: int
+    nearest_cutoff: float
+    index_chars: int
+    notes_chars: int
+
+
+@dataclass
 class WeeklyConfig:
     weekly_dir: str
     stale_task_days: int
@@ -253,6 +266,7 @@ class Config:
     idea_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["idea_statuses"]))
     lesson_statuses: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["lesson_statuses"]))
     bys: list[str] = field(default_factory=lambda: list(NOTE_VOCAB_DEFAULTS["bys"]))
+    interpret: InterpretConfig = field(default_factory=lambda: load_interpret_section({}))
 
     def statuses_for(self, note_type: str) -> list[str]:
         """The status vocabulary of an idea, task or lesson note."""
@@ -326,6 +340,18 @@ def load_capture_section(data: dict) -> CaptureConfig:
     if not isinstance(hidden, list) or not all(isinstance(t, str) and t.strip() and not t.strip().startswith("#") for t in hidden):
         raise PortfolioError(2, f"config capture.receipt_hidden_tags must be a list of tag names without '#', got {hidden!r}")
     return CaptureConfig(digest=digest, receipt_hidden_tags=[t.strip() for t in hidden], **ints)
+
+
+def load_interpret_section(data: dict) -> InterpretConfig:
+    """The optional ``[interpret]`` table merged over INTERPRET_DEFAULTS: a mode word, positive integers and a cutoff in [0.5, 1.0]."""
+    v = _section(data, "interpret", INTERPRET_DEFAULTS)
+    if v["mode"] not in INTERPRET_MODES:
+        raise PortfolioError(2, f"config interpret.mode must be one of {', '.join(INTERPRET_MODES)}, got {v['mode']!r}")
+    cutoff = v["nearest_cutoff"]
+    if isinstance(cutoff, bool) or not isinstance(cutoff, (int, float)) or not 0.5 <= cutoff <= 1.0:
+        raise PortfolioError(2, f"config interpret.nearest_cutoff must be a number from 0.5 to 1.0, got {cutoff!r}")
+    ints = _positive_ints("interpret", v, ("max_instructions", "max_tasks", "index_chars", "notes_chars"))
+    return InterpretConfig(mode=v["mode"], nearest_cutoff=float(cutoff), **ints)
 
 
 def load_weekly_section(data: dict) -> WeeklyConfig:
@@ -564,6 +590,7 @@ def load_config(path: Path) -> Config:
             raise PortfolioError(2, f"config weekly.dir {weekly.weekly_dir!r} overlaps triage.{name} {getattr(triage, name)!r}; the weekly files and the note dirs must be disjoint")
     note_vocab = load_note_vocab(voc)
     capture = load_capture_section(data.get("capture", {}))
+    interpret = load_interpret_section(data.get("interpret", {}))
     lessons = load_lessons_section(data.get("lessons", {}))
     for name in ("memory_dir", "undo_dir"):   # outside the vault: a copy inside it would be mirrored, indexed and listed as a note
         d = getattr(lessons, name)
@@ -581,7 +608,7 @@ def load_config(path: Path) -> Config:
                   v["daily_notes_heading"], v["register_page"], p["project_prefix"], p["program_prefix"],
                   list(voc["statuses"]), list(voc["areas"]), voc["history_heading"], voc["inputs_heading"], triage, weekly, capture,
                   lessons, ideas, structure,
-                  note_vocab["task_statuses"], note_vocab["idea_statuses"], note_vocab["lesson_statuses"], note_vocab["bys"])
+                  note_vocab["task_statuses"], note_vocab["idea_statuses"], note_vocab["lesson_statuses"], note_vocab["bys"], interpret=interpret)
 
 
 # ------------------------------------------------------------------ text ----

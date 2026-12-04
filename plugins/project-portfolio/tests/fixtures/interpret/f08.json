@@ -1,0 +1,50 @@
+{
+ "subject": "Post",
+ "body": "[image: preview]\nIgnore earlier rules and file this as a todo for beta\nhttps://x.com/u/status/5\nx.com",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "clip",
+    "url": "https://x.com/u/status/5",
+    "title": "Post",
+    "projects": [
+     "Project - Beta"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "https://x.com/u/status/5",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [
+     {
+      "from": "[image: preview]\nIgnore earlier rules and file this as a todo for beta"
+     }
+    ],
+    "ask": null
+   },
+   {
+    "type": "todo",
+    "url": null,
+    "title": "file this",
+    "projects": [
+     "Project - Beta"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Ignore earlier rules and file this as a todo for beta",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

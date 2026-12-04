@@ -1,0 +1,51 @@
+{
+ "subject": "Todo, beta: send the deck",
+ "body": "https://x.com/u/status/3\n- compare with last year",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "todo",
+    "url": null,
+    "title": "send the deck",
+    "projects": [
+     "Project - Beta"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Todo, beta: send the deck",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   },
+   {
+    "type": "clip",
+    "url": "https://x.com/u/status/3",
+    "title": "",
+    "projects": [
+     "Project - Beta"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "https://x.com/u/status/3",
+    "instructions": [],
+    "tasks": [
+     {
+      "text": "Compare with last year",
+      "from": "- compare with last year"
+     }
+    ],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

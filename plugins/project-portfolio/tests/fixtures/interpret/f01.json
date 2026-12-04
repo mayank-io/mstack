@@ -1,0 +1,36 @@
+{
+ "subject": "Post by a founder",
+ "body": "worth reading for the pricing angle\n\nhttps://x.com/founder/status/1\nFounder Name (@founder) 1.1K likes · 28 replies\nx.com",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "clip",
+    "url": "https://x.com/founder/status/1",
+    "title": "Post by a founder",
+    "projects": [],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "https://x.com/founder/status/1",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [
+     {
+      "text": "worth reading for the pricing angle",
+      "from": "worth reading for the pricing angle"
+     }
+    ],
+    "content": [
+     {
+      "from": "Founder Name (@founder) 1.1K likes · 28 replies\nx.com"
+     }
+    ],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

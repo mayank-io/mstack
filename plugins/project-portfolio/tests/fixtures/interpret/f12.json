@@ -1,0 +1,36 @@
+{
+ "subject": "Clip: deck",
+ "body": "the numbers on page 3 look off",
+ "attachments": [
+  "deck.pdf"
+ ],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "clip",
+    "url": null,
+    "title": "deck",
+    "projects": [],
+    "routes": [],
+    "tags": [],
+    "attachments": [
+     "deck.pdf"
+    ],
+    "from": "Clip: deck",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [
+     {
+      "text": "the numbers on page 3 look off",
+      "from": "the numbers on page 3 look off"
+     }
+    ],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

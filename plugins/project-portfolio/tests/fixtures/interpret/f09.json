@@ -1,0 +1,27 @@
+{
+ "subject": "Clip: report",
+ "body": "https://example.com/a",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "clip",
+    "url": "https://example.com/b",
+    "title": "report",
+    "projects": [],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Clip: report",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

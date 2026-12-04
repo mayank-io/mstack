@@ -1,0 +1,55 @@
+{
+ "subject": "Fwd: quarterly notes",
+ "body": "keep this for gamma\n\n---------- Forwarded message ---------\nFrom: someone <a@example.com>\nIdea, zeta: not mine\nhttps://example.com/report",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "note",
+    "url": null,
+    "title": "quarterly notes",
+    "projects": [
+     "Project - Gamma"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "keep this for gamma",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [
+     {
+      "text": "keep this for gamma",
+      "from": "keep this for gamma"
+     }
+    ],
+    "content": [
+     {
+      "from": "---------- Forwarded message ---------\nFrom: someone <a@example.com>\nIdea, zeta: not mine\nhttps://example.com/report"
+     }
+    ],
+    "ask": null
+   },
+   {
+    "type": "idea",
+    "url": null,
+    "title": "not mine",
+    "projects": [
+     "zeta"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "Idea, zeta: not mine",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

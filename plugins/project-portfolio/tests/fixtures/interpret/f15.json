@@ -1,0 +1,36 @@
+{
+ "subject": "summarize this and put it under beta",
+ "body": "https://example.com/post",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "clip",
+    "url": "https://example.com/post",
+    "title": "",
+    "projects": [
+     "Project - Beta"
+    ],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "https://example.com/post",
+    "instructions": [
+     {
+      "text": "summarize",
+      "note": null,
+      "create": false,
+      "from": "summarize this"
+     }
+    ],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

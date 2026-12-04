@@ -1,0 +1,27 @@
+{
+ "subject": "remind me to renew the domain",
+ "body": "",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "todo",
+    "url": null,
+    "title": "renew the domain",
+    "projects": [],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "remind me to renew the domain",
+    "instructions": [],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

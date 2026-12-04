@@ -1,0 +1,34 @@
+{
+ "subject": "Clip, summarize: [0000.00001] Widget Bench: Can an Agent Count Widgets",
+ "body": "https://arxiv.org/abs/0000.00001",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "clip",
+    "url": "https://arxiv.org/abs/0000.00001",
+    "title": "Widget Bench: Can an Agent Count Widgets",
+    "projects": [],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "https://arxiv.org/abs/0000.00001",
+    "instructions": [
+     {
+      "text": "summarize",
+      "note": null,
+      "create": false,
+      "from": "summarize"
+     }
+    ],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}

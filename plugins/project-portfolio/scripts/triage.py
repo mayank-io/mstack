@@ -18,7 +18,10 @@ vault's template when the day has not started yet. ``parse --correction`` reads 
 Everything vault-specific comes from ``~/.mstack/project-portfolio/config.toml`` (``--config`` overrides); the
 optional ``[triage]`` table adds type aliases and target directories. stdlib only, Python >= 3.11. JSON on stdout.
 
-Exit codes: 0 done; 2 bad arguments or config; 4 the daily note could not be written (no heading block, no template); 9 unexpected failure.
+``interpret-pack`` and ``check-plan`` are the capture interpreter's pack and plan validator (``interpret.py``).
+
+Exit codes: 0 done; 2 bad arguments or config; 4 the daily note could not be written (no heading block, no template); 8 check-plan
+refused the plan (the reasons on stderr and as ``{"refused": [...]}`` on stdout); 9 unexpected failure.
 """
 from __future__ import annotations
 
@@ -509,8 +512,16 @@ def strip_link_cards(body: str, aliases: dict[str, list[str]]) -> str:
 
     Text the card shows (a page title, a post's preview text) stays: it reads as the user's points, and the receipt leaves out a point
     that turns out to be the clipped page's own text. A run with no host line is untouched."""
+    lines, drop, _ = link_cards(body, aliases)
+    return "\n".join(ln for k, ln in enumerate(lines) if k not in drop)
+
+
+def link_cards(body: str, aliases: dict[str, list[str]]) -> tuple[list[str], set[int], list[tuple[int, int, int]]]:
+    """The body's lines, the indices ``strip_link_cards`` removes, and each bound card as ``(run start, first copy of the link,
+    host line)``, so a caller can fence the card's preview text that ``strip_link_cards`` keeps."""
     lines = (body or "").replace("\r\n", "\n").split("\n")
     drop: set[int] = set()
+    cards: list[tuple[int, int, int]] = []
     i = 0
     while i < len(lines):
         if not lines[i].strip():
@@ -538,7 +549,8 @@ def strip_link_cards(body: str, aliases: dict[str, list[str]]) -> str:
             drop.update(m for m in range(first + 1, i) if links[m] == links[j])
             if first > start and IMAGE_LINE_RX.match(lines[first - 1].strip()):
                 drop.add(first - 1)
-    return "\n".join(ln for k, ln in enumerate(lines) if k not in drop)
+            cards.append((start, first, k))
+    return lines, drop, cards
 
 
 def _classify_lines(lines: list[str], aliases: dict[str, list[str]]) -> list[tuple[str, str, ParsedCapture | None]]:
@@ -1067,6 +1079,19 @@ def _read_body(args: argparse.Namespace) -> str:
         raise PortfolioError(2, f"cannot read --body-file: {e}")
 
 
+def _read_json(path: str, label: str, code: int):
+    """A JSON file the caller wrote; unreadable or not JSON is exit ``code`` (8 for the model's answer: a refusal, not a fault)."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as e:
+        raise PortfolioError(2, f"cannot read {label}: {e}")
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        if code == 8:
+            import interpret
+            raise interpret.PlanError([f"the answer is not JSON: {e}"])
+        raise PortfolioError(code, f"{label} is not JSON: {e}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="triage.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help=f"config file (default {DEFAULT_CONFIG})")
@@ -1078,6 +1103,14 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--attachment", nargs="?", const="", default=None, metavar="NAME", help="an attachment is present (optionally its file name)")
         if name == "parse":
             sp.add_argument("--correction", action="store_true", help="read the body's first unquoted line as a reply and print {mode, value, scope} (M2 shape)")
+    sp = sub.add_parser("interpret-pack", help="the pack the capture interpreter's model reads for one mail")
+    sp.add_argument("--subject", default="")
+    sp.add_argument("--body-file", help="file with the body; '-' for stdin")
+    sp.add_argument("--attachment", action="append", default=[], metavar="NAME", help="an attachment's file name; repeat for several")
+    sp.add_argument("--context-file", help="JSON object passed to the model as context (a reply's family, a question asked)")
+    sp = sub.add_parser("check-plan", help="validate the model's plan against its pack; exit 8 when refused")
+    sp.add_argument("--pack", required=True, help="the pack interpret-pack printed")
+    sp.add_argument("--answer-file", required=True, help="the plan object the model answered with")
     sp = sub.add_parser("resolve")
     sp.add_argument("scope")
     sp = sub.add_parser("log")
@@ -1117,6 +1150,24 @@ def main(argv: list[str] | None = None) -> int:
             out = asdict(route(args.subject, _read_body(args), cfg, has_attachment=args.attachment is not None, attachment_name=args.attachment or None))
         elif args.cmd == "resolve":
             out = asdict(resolve(args.scope, cfg))
+        elif args.cmd == "interpret-pack":
+            import interpret
+            context = _read_json(args.context_file, "--context-file", 2) if args.context_file else None
+            if context is not None and not isinstance(context, dict):
+                raise PortfolioError(2, "--context-file must hold a JSON object")
+            out = interpret.interpret_pack(cfg, args.subject, _read_body(args), list(args.attachment), context=context)
+        elif args.cmd == "check-plan":
+            import interpret
+            pack = _read_json(args.pack, "--pack", 2)
+            try:
+                answer = _read_json(args.answer_file, "--answer-file", 8)
+                out = interpret.check_plan(pack, answer, cfg)
+            except interpret.PlanError as e:
+                for r in e.reasons:
+                    print(f"triage: refused: {r}", file=sys.stderr)
+                json.dump({"refused": e.reasons}, sys.stdout, ensure_ascii=False)
+                sys.stdout.write("\n")
+                return 8
         else:
             today = args.today or dt.date.today().isoformat()
             try:

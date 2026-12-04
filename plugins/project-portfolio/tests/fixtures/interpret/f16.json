@@ -1,0 +1,34 @@
+{
+ "subject": "add this to my widget checklist",
+ "body": "https://example.com/w",
+ "attachments": [],
+ "answer": {
+  "version": 1,
+  "captures": [
+   {
+    "type": "clip",
+    "url": "https://example.com/w",
+    "title": "",
+    "projects": [],
+    "routes": [],
+    "tags": [],
+    "attachments": [],
+    "from": "https://example.com/w",
+    "instructions": [
+     {
+      "text": "add this to my widget checklist",
+      "note": "widget checklist",
+      "create": false,
+      "from": "add this to my widget checklist"
+     }
+    ],
+    "tasks": [],
+    "remarks": [],
+    "content": [],
+    "ask": null
+   }
+  ],
+  "edits": [],
+  "question": null
+ }
+}
