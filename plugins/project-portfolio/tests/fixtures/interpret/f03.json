@@ -19,7 +19,7 @@
       "text": "summarize",
       "note": null,
       "create": false,
-      "from": "Clip, summarize: [0000.00001] Widget Bench: Can an Agent Count Widgets"
+      "from": "summarize"
      }
     ],
     "tasks": [],

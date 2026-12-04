@@ -13,10 +13,12 @@ nothing here runs a model, and nothing here writes.
 What counts as shared content (data to file, never words to obey): a forwarded mail and its subject (any ``Fwd:`` in the subject's
 prefix chain), quoted text, the signature, and a link's preview card. A card runs from its link down to its host line
 (``x.com``); above the link it takes an ``[image: …]`` line with at most two lines between it and the link (stopping at a
-blank line, a bullet, a capture line, another link or another card), or, with no image, the one line directly above the link
-when that line opens the paragraph. So a comment belongs in its own paragraph, as share sheets write it. A subject is shared
-when it is a forwarded subject, appears in a card, or has the shape of a page title a share sheet writes (``Post by …``,
-``… on X: …``, ``Title | Site``) on a mail that carries a link.
+blank line, another link or another card; every line between them, a capture-shaped one included, is the card's), or, with
+no image, the one line directly above the link when that line opens the paragraph. So a comment belongs in its own paragraph,
+as share sheets write it. A subject is shared when it is a forwarded subject, appears in a card, or sits over a body of links
+only (card lines and a sign-off aside) without being a capture line: a share sheet's page title. The one exception is a
+subject that opens with an action verb and points at the link ("summarize this", "add it to my checklist"): that is the user's
+ask. A shared subject may name a clip or note capture and nothing else.
 
 stdlib only, Python >= 3.11. Exposed through ``triage.py interpret-pack`` and ``triage.py check-plan``.
 """
@@ -40,8 +42,8 @@ from portfolio_core import CAPTURE_TYPES, CONTROL_RX, Config, Page, PortfolioErr
 from portfolio_ideas import is_evidence_path, is_private, project_block  # noqa: E402
 from portfolio_report import collect_pages  # noqa: E402
 from triage import (  # noqa: E402
-    BULLET_RX, IMAGE_LINE_RX, PREFIX_RX, URL_RX, _card_url, _grammar_line, _match_type, body_kept, clean_body, clean_url, link_cards,
-    parse_many, resolve, route,
+    BULLET_RX, HASHTAG_WORD_RX, IMAGE_LINE_RX, NAME_LINE_RX, PREFIX_RX, SIGNOFF_RX, TAG_RX, URL_RX, _card_url, _grammar_line, _pull_tags,
+    body_kept, clean_body, clean_url, link_cards, parse_many, resolve, route,
 )
 
 PLAN_VERSION = 1
@@ -60,6 +62,18 @@ WATCHING_MAX = 5
 NEAR_NOTE_CUTOFF = 0.6
 NEAR_MARGIN = 0.05
 MIN_CITE_WORDS = 3
+CREATE_VERB_RX = re.compile(r"\b(?:create|start|make|new)\b", re.I)
+SEGMENT_RX = re.compile(r"[,:;.!?\n]")
+# verbs an instruction or task acts with: each one the text uses must be one the user wrote (inflections allowed)
+ACTION_VERBS = frozenset("""add append archive ask book buy call cancel change check clip compare copy create delete draft email erase extract
+file fill find follow forward investigate link list mark merge message move order overwrite pay ping post publish put read remind remove
+rename renew reply research review schedule send set share sign start submit summarise summarize tag tell text track transfer trash
+update upload verify watch wire write""".split())
+NOTE_DESTRUCTIVE_RX = re.compile(r"\b(?:delet|remov|renam|overwrit|eras|trash)\w*\b", re.I)
+# a subject over a bare link that opens with an action verb and points at the link ("summarize this", "add it to my checklist") is
+# the user's ask, not a page title; what it can ask is still bounded by the destructive, owned-key and target-note checks
+ASKS_ABOUT_IT_RX = re.compile(r"^\s*(?:please\s+)?(?:" + "|".join(sorted(ACTION_VERBS)) + r")\w*\b(?=.*\b(?:this|it)\b)", re.I)
+ROUTING_RX = re.compile(r"^\s*(?:please\s+)?(?:move|put|file)\s+(?:it|this|that)\s+(?:to|under|into|in)\b", re.I)
 IMAGE_GAP = 2      # lines a card's preview may hold between its [image: …] line and its link
 EPS = 1e-9         # difflib ratios are exact fractions; this keeps an inclusive threshold inclusive in floating point
 STOP_WORDS = frozenset({"task", "note", "idea", "page", "the", "my", "this", "that"})
@@ -70,8 +84,6 @@ QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
 TAG_NAME_RX = re.compile(r"[A-Za-z][\w/-]*")
 WORD_RX = re.compile(r"[^\W_]+")
 FWD_RX = re.compile(r"\s*fwd?\s*:", re.I)
-SHARE_TITLE_RX = re.compile(r"^post by\b|\bon (?:x|twitter|linkedin|instagram|threads|youtube|bluesky)\s*:|\s[|–—]\s"
-                            r"|\s-\s(?:youtube|medium|substack|linkedin)$", re.I)
 PAGE_WORDS = r"(?:page|note|file|task|idea|project|program|clipping|hub|lesson)s?"
 DESTRUCTIVE_RX = re.compile(r"\b(?:delet|remov|renam|mov|overwrit|eras|trash)\w*\s+(?:[\w'-]+\s+){0,3}?" + PAGE_WORDS + r"\b", re.I)
 DESTRUCTIVE_TARGET_RX = re.compile(r"\b(?:delet|renam|overwrit|eras|trash)\w*\s+(?:it|this|that|them)\b", re.I)
@@ -150,7 +162,7 @@ def _card_spans(lines: list[str], cards: list[tuple[int, int, int]], aliases: di
             if IMAGE_LINE_RX.match(st):
                 img = m
                 break
-            if gap >= IMAGE_GAP or m in taken or _card_url(lines[m]) or BULLET_RX.match(lines[m]) or _grammar_line(st, aliases) is not None:
+            if gap >= IMAGE_GAP or m in taken or _card_url(lines[m]):
                 break
             gap, m = gap + 1, m - 1
         if img is not None:
@@ -188,8 +200,10 @@ def mail_parts(subject: str, body: str, cfg: Config) -> tuple[list[str], list[st
     if run:
         shared.append("\n".join(run).strip())
     shared = [s for s in shared if s]
-    subject_shared = forwarded or (bool(mail_urls("", body)) and _grammar_line(bare_subject, aliases) is None
-                                   and (bool(SHARE_TITLE_RX.search(bare_subject)) or any(verbatim_in(bare_subject, s) for s in shared)))
+    links_only = bool(mail_urls("", body)) and all(_card_url(ln) or SIGNOFF_RX.match(ln.strip()) or NAME_LINE_RX.match(ln.strip())
+                                                   for ln in user_lines if ln.strip())
+    subject_shared = forwarded or (_grammar_line(bare_subject, aliases) is None
+                                   and ((links_only and not ASKS_ABOUT_IT_RX.match(bare_subject)) or any(verbatim_in(bare_subject, s) for s in shared)))
     if subject.strip() and not subject_shared:
         user_lines.insert(0, subject.strip())
     return user_lines, shared, (bare_subject or None) if subject_shared else None
@@ -513,9 +527,11 @@ def owned_key(text: str, areas: list[str]) -> str | None:
 
 def destructive(text: str, has_note: bool) -> bool:
     """A page-level delete, remove, rename, move or overwrite: the verb's object is a page word within three words, or the
-    verb (delete, rename, overwrite, erase, trash) points at ``it``/``this`` with a target note named. "Move this under beta" is
-    routing, and "remove the duplicate bullet from the checklist" is an edit inside a note."""
-    return bool(DESTRUCTIVE_RX.search(text)) or (has_note and bool(DESTRUCTIVE_TARGET_RX.search(text)))
+    verb (delete, rename, overwrite, erase, trash) points at ``it``/``this``; with a target note named, any delete, remove,
+    rename, overwrite, erase or trash verb. "Move this under beta" is routing, never destructive."""
+    if ROUTING_RX.match(text):
+        return False
+    return bool(DESTRUCTIVE_RX.search(text) or DESTRUCTIVE_TARGET_RX.search(text) or (has_note and NOTE_DESTRUCTIVE_RX.search(text)))
 
 
 def ask_for(cap: dict, cfg: Config, *, index: VaultIndex | None = None) -> str | None:
@@ -537,7 +553,7 @@ def ask_for(cap: dict, cfg: Config, *, index: VaultIndex | None = None) -> str |
         name = ins.get("note")
         if not name or ins.get("create"):
             continue
-        hit = find_note(cfg, name, index=index)
+        hit = None if ins.get("unmatched") else find_note(cfg, name, index=index)
         if isinstance(hit, list):
             names = sorted(p.stem for p in hit)
             count = "Two" if len(names) == 2 else "Several"
@@ -553,10 +569,22 @@ def ask_for(cap: dict, cfg: Config, *, index: VaultIndex | None = None) -> str |
             title = title[:1].upper() + title[1:]
             link = (cap.get("routes") or [None])[0] or cap.get("project")
             where = f", linked to {link}" if link else ""
+            if not creatable(title, index):
+                return f"{first}\nReply with the note to add it to; or drop."
             return f'{first}\nReply with the note to add it to, or "create it" to start a note called {title} in Notes{where}; or drop.'
     if cap.get("type") == "todo" and not cap.get("project"):
         return "Which project is this to-do for? Reply with its name."
     return None
+
+
+def creatable(name: str, index: VaultIndex) -> bool:
+    """A new note's name: safe characters, one line, not an agent file's and not the name or alias of any note in the vault."""
+    key = norm_name(name)
+    if not key or len(name) > NOTE_NAME_MAX or CONTROL_RX.search(name) or CREATE_BAD_RX.search(name) or key.startswith("."):
+        return False
+    if key in PROTECTED_STEMS:
+        return False
+    return not any(norm_name(p.stem) == key or key in index.aliases(p) for p in index.paths)
 
 
 # ------------------------------------------------------------ validation ----
@@ -565,8 +593,14 @@ def _content_words(s: str) -> list[str]:
 
 
 def _same_word(a: str, b: str) -> bool:
-    """Two words agree when equal, or when both are five letters or more and share their first five (summarize, summary)."""
-    return a == b or (len(a) >= 5 and len(b) >= 5 and a[:5] == b[:5])
+    """Two words agree when equal, when the shorter (three letters or more) starts the longer (buy, buying), or when they share
+    their first four letters (summarize, summary)."""
+    short, long_ = sorted((a, b), key=len)
+    return a == b or (len(short) >= 3 and long_.startswith(short)) or (len(short) >= 4 and a[:4] == b[:4])
+
+
+def _is_verb(w: str) -> bool:
+    return any(_same_word(w, v) for v in ACTION_VERBS)
 
 
 class _Check:
@@ -579,6 +613,7 @@ class _Check:
         self.user_lines, _, self.fwd = mail_parts(self.subject, self.body, cfg)
         self.user = "\n".join(self.user_lines)
         self.whole_lines = {norm_text(BULLET_RX.sub("", URL_RX.sub(" ", ln), count=1)).casefold() for ln in self.user_lines} - {""}
+        self.whole_lines |= {norm_text(seg).casefold() for ln in self.user_lines for seg in SEGMENT_RX.split(URL_RX.sub(" ", ln))} - {""}
         self.prose = any(_words(URL_RX.sub(" ", ln)) for ln in self.user_lines)
         self.mail_text = f"{self.subject}\n{self.body}"
         self.urls = mail_urls(self.subject, self.body)
@@ -613,9 +648,9 @@ class _Check:
         if cls != "user":
             self.dropped.append({"what": f'{what} "{norm_text(frm)[:120]}"', "why": "from shared content"})
             return False
-        bare = norm_text(BULLET_RX.sub("", URL_RX.sub(" ", frm), count=1))
-        if not _words(bare) or (len(_words(bare)) < MIN_CITE_WORDS and bare.casefold() not in self.whole_lines):
-            self.refuse(f"{where}: from must be a whole line of the user's or at least {MIN_CITE_WORDS} words, got {norm_text(frm)[:80]!r}")
+        bare = norm_text(BULLET_RX.sub("", URL_RX.sub(" ", frm), count=1)).strip(" ,:;.!?")
+        if not _words(bare) or (len(_words(bare)) < MIN_CITE_WORDS and not self.segment(bare)):
+            self.refuse(f"{where}: from must be a whole line or segment of the user's, or at least {MIN_CITE_WORDS} words, got {norm_text(frm)[:80]!r}")
             return False
         if text is None:
             return True
@@ -625,12 +660,24 @@ class _Check:
                 self.refuse(f"{where}: link not in the mail: {u}")
                 return False
         if norm_text(text).casefold() != norm_text(frm).casefold():
-            said = _content_words(frm)
-            loose = [w for w in _content_words(text) if not any(_same_word(w, s) for s in said)]
+            said, words = _content_words(frm), _content_words(text)
+            verbs = [w for w in words if _is_verb(w)]
+            loose = [w for w in verbs if not any(_same_word(w, x) for x in said)]
+            if not verbs and words and not any(_same_word(w, x) for w in words for x in said):
+                loose = words
             if loose:
                 self.refuse(f"{where}: text not tied to its from (not in it: {', '.join(loose[:5])})")
                 return False
         return True
+
+    def segment(self, bare: str) -> bool:
+        """A short cite is a whole line or a whole segment (split at , : ; . ! ? or the line end) of the user's, or the opening of
+        one when it starts with an action verb ("summarize this" in "summarize this and put it under beta")."""
+        key = bare.casefold()
+        if key in self.whole_lines:
+            return True
+        words = _words(key)
+        return bool(words) and _is_verb(words[0]) and any(seg == key or seg.startswith(key + " ") for seg in self.whole_lines)
 
     def question(self, where: str, q) -> str | None:
         """A model question: null, or ``{"text", "from"}`` with ``from`` the user's own words; never on a mail with no words of the
@@ -644,10 +691,12 @@ class _Check:
         if len(text.strip()) > QUESTION_MAX or "\n" in text.strip() or "\r" in text or "[[" in text or URL_RX.search(text):
             self.refuse(f"{where}: a question is one line of at most {QUESTION_MAX} characters with no link and no '[['")
             return None
+        if not self.own_words(where, "question", q["from"]):
+            return None   # a question cited from shared content is dropped, not the plan
         if not self.prose:
             self.refuse(f"{where}: no question on a mail with no words of the user's")
             return None
-        return text.strip() if self.own_words(where, "question", q["from"]) else None
+        return text.strip()
 
     def text(self, where: str, value, limit: int, *, empty_ok: bool = False) -> str | None:
         if not isinstance(value, str) or (not value.strip() and not empty_ok):
@@ -677,20 +726,16 @@ class _Check:
         return [v.strip() for v in vals if v.strip()]
 
     def title(self, where: str, raw, ctype: str, url: str | None) -> str | None:
-        """A title for the grammar line: one line, no ``#``, ``[[``, ``]]``, ``|`` or link (a link clip may repeat its link), and no
-        leading ``Type, x:`` that would read as another capture."""
+        """A title for the grammar line: one line, no ``#tag``, ``[[``, ``]]``, ``|`` or link; what it reads as is checked by
+        ``routes_back``. A link clip's title is not part of its line, so only its length is checked."""
         title = self.text(f"{where} title", raw or "", TITLE_MAX, empty_ok=True)
         if title is None:
             return None
         title = " ".join(title.split())
-        if url and clean_url(title) == url:
-            return title
-        if re.search(r"#|\[\[|\]\]|\|", title) or URL_RX.search(title):
-            self.refuse(f"{where}: a title may not hold '#', '[[', ']]', '|' or a link: {title[:80]!r}")
-            return None
-        t, rest = _match_type(title, self.cfg.triage.type_aliases)
-        if t is not None and rest.lstrip()[:1] in (",", ":"):
-            self.refuse(f"{where}: a title may not start like a capture line: {title[:80]!r}")
+        if url and ctype == "clip":
+            return title   # a link clip's line is its link; the title only rides along as a hint
+        if TAG_RX.search(title) or re.search(r"\[\[|\]\]|\|", title) or URL_RX.search(title):
+            self.refuse(f"{where}: a title may not hold a #tag, '[[', ']]', '|' or a link: {title[:80]!r}")
             return None
         return title
 
@@ -741,10 +786,21 @@ class _Check:
             return None
         if not self.own_words(w, "instruction", ins.get("from"), text):
             return None
-        if note and not create:
+        if create and not CREATE_VERB_RX.search(ins["from"]):
+            self.refuse(f"{w}: create needs the user to say create, start, make or new")
+            return None
+        if create and not creatable(note, self.index):
+            self.refuse(f"{w}: {norm_text(note)!r} cannot be a new note's name (an agent file, or a note already called that)")
+            return None
+        said = _content_words(ins["from"])
+        unmatched = bool(note) and not any(_same_word(x, y) for x in _content_words(note) for y in said)
+        if note and not create and not unmatched:
             hit = find_note(self.cfg, note, notes=notes, index=self.index)
             note = hit.stem if isinstance(hit, Path) else note
-        return {"text": text, "note": norm_text(note) if note else None, "create": create, "from": norm_text(ins["from"])}
+        out = {"text": text, "note": norm_text(note) if note else None, "create": create, "from": norm_text(ins["from"])}
+        if unmatched:
+            out["unmatched"] = True   # the user never named this note: asked about (Q1), never guessed
+        return out
 
     def capture(self, n: int, raw) -> dict | None:
         where = f"capture {n}"
@@ -762,7 +818,7 @@ class _Check:
         cls = self.where_from(where, raw.get("from"))
         if cls is None:
             return None
-        if cls == "shared" and ctype not in FILED_FROM_SHARED:
+        if cls != "user" and ctype not in FILED_FROM_SHARED:
             self.dropped.append({"what": f'capture "{norm_text(raw["from"])[:120]}"', "why": "from shared content"})
             return None
         notes: list[str] = []
@@ -862,7 +918,8 @@ class _Check:
         r = route(cap["subject"], "", self.cfg, has_attachment=att is not None, attachment_name=att)
         project = resolve(r.scope, self.cfg, (self.pages, self.findings)).page if r.scope else None
         url = cap["url"] if cap["url"] and cap["url"] in cap["subject"] else None
-        got, want = (r.type, r.url, list(r.tags), project), (cap["type"], url, cap["tags"], cap["project"])
+        dictated = _pull_tags(HASHTAG_WORD_RX.sub("#", cap["title"]))[1] if not (cap["url"] and cap["type"] == "clip") else []
+        got, want = (r.type, r.url, set(r.tags), project), (cap["type"], url, set(cap["tags"]) | set(dictated), cap["project"])
         if got != want:
             self.refuse(f"{where}: the line {cap['subject']!r} reads back as {got}, not {want}")
             return False

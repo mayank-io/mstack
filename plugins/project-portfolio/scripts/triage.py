@@ -526,8 +526,8 @@ def strip_link_cards(body: str, aliases: dict[str, list[str]]) -> str:
 
 
 def link_cards(body: str, aliases: dict[str, list[str]]) -> tuple[list[str], set[int], list[tuple[int, int, int]]]:
-    """The body's lines, the indices ``strip_link_cards`` removes, and each card as ``(run start, first copy of the link, host
-    line)``, so a caller can fence the card's preview text that ``strip_link_cards`` keeps. A card whose link and host line have a
+    """The body's lines, the indices ``strip_link_cards`` removes, and each card as ``(run start, the link's first copy in the run
+    (not across another link), host line)``, so a caller can fence the card's preview text that ``strip_link_cards`` keeps. A card whose link and host line have a
     capture-shaped line between them is listed too (that line may be the card's own text), though nothing of it is removed."""
     lines = (body or "").replace("\r\n", "\n").split("\n")
     drop: set[int] = set()
@@ -548,8 +548,14 @@ def link_cards(body: str, aliases: dict[str, list[str]]) -> tuple[list[str], set
             j = next((j for j in range(k - 1, start - 1, -1) if links[j]), None)   # the nearest link above
             if j is None or _card_host(links[j]) != _canon_host(word) or not _card_host(links[j]):
                 continue
+            fence = j   # the fence starts at the link's first copy above, never across another link
+            for m in range(j - 1, start - 1, -1):
+                if links[m] and links[m] != links[j]:
+                    break
+                if links[m] == links[j]:
+                    fence = m
             if any(not links[m] and _grammar_line(lines[m].strip(), aliases) is not None for m in range(j + 1, k)):
-                cards.append((start, j, k))   # a capture line between: the parser leaves the run alone, the fence still covers it
+                cards.append((start, fence, k))   # a capture line between: the parser leaves the run alone, the fence still covers it
                 continue
             first = j   # walk back over this link's own card: its copies and its metadata, never across another link or other text
             while first - 1 >= start and (links[first - 1] == links[j] or CARD_META_RX.search(lines[first - 1])):
@@ -560,7 +566,7 @@ def link_cards(body: str, aliases: dict[str, list[str]]) -> tuple[list[str], set
             drop.update(m for m in range(first + 1, i) if links[m] == links[j])
             if first > start and IMAGE_LINE_RX.match(lines[first - 1].strip()):
                 drop.add(first - 1)
-            cards.append((start, first, k))
+            cards.append((start, min(first, fence), k))
     return lines, drop, cards
 
 
