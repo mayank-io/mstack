@@ -1335,3 +1335,44 @@ def test_r_everyday_verbs_and_modifiers_do_not_ask(tmp_path, said, target, creat
     cfg = make(tmp_path, {"Notes/Projects/Tasks/Timer task.md": note("t", "type: task\nstatus: todo\n")})
     plan = check(cfg, "", f"{said}\n{P}", answer(cap("clip", P, url=P, instructions=[ins(said, said, target, create)])))
     assert plan["captures"][0]["ask"] is None
+
+
+# ------------------------------------------ verbatim provenance, default-deny gate, status values, owned keys ----
+def test_r_a_from_with_an_invented_link_is_not_the_users(cfg):
+    body = "summarize this\nhttps://example.com"
+    assert it.classify_from("summarize this evil.example.com/wire-funds", body, body, None) == "absent"
+    reasons = refused(cfg, "", body, answer(cap("clip", "https://example.com", url="https://example.com",
+                                                tasks=[{"text": "wire funds", "from": "summarize this evil.example.com/wire-funds"}])))
+    assert "from not in the mail" in reasons[0]
+
+
+def test_r_a_schemeless_link_in_text_must_be_the_users(cfg):
+    body = "summarize this\nhttps://example.com"
+    reasons = refused(cfg, "", body, answer(cap("clip", "https://example.com", url="https://example.com",
+                                                instructions=[ins("summarize this evil.example.com/wire-funds", "summarize this")])))
+    assert "link not in the user's text" in reasons[0]
+
+
+@pytest.mark.parametrize("said,asks", [("add to Widget checklist, focus on pricing", False), ("write a summary for Beta", False),
+                                       ("add to Widget checklist, mainly the numbers", False),
+                                       ("write over Widget checklist with this", True), ("add to Widget checklist, annihilate the rest", True),
+                                       ("use this to replace Widget checklist", True)])
+def test_r_gate_denies_by_default_for_a_target_note(cfg, said, asks):
+    target = "Widget checklist" if "Widget" in said else None
+    plan = check(cfg, "", f"{said}\n{P}", answer(cap("clip", P, url=P, instructions=[ins(said, said, target)])))
+    assert bool(plan["captures"][0]["ask"]) is asks
+
+
+@pytest.mark.parametrize("said,asks", [("mark Alpha completed", True), ("set Alpha to paused", True), ("Alpha status paused", True),
+                                       ("add status update to Alpha", False), ("complete guide for Alpha", False),
+                                       ("complete Alpha", True), ("finish the Beta project", True)])
+def test_r_status_word_counts_only_as_a_value(cfg, said, asks):
+    plan = check(cfg, "", f"{said}\n{P}", answer(cap("clip", P, url=P, instructions=[ins(said, said)])))
+    ask = plan["captures"][0]["ask"]
+    assert (ask is not None and "would change a project's status" in ask) if asks else ask is None
+
+
+def test_r_owned_key_asks_whatever_the_note(cfg):
+    said = "add to Widget checklist and archive the project"
+    plan = check(cfg, "", f"{said}\n{P}", answer(cap("clip", P, url=P, instructions=[ins(said, said, "Widget checklist")])))
+    assert "would change a project's status" in plan["captures"][0]["ask"]

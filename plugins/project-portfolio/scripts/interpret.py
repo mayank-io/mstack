@@ -93,15 +93,18 @@ NOTE_VERBS = (_inflections("delete remove rename overwrite erase trash wipe clea
 # a clause that touches a target note or names a page acts only through these verbs (inflections allowed); "mark" only to mark done
 SAFE_VERBS = frozenset(_inflections("add append link tag summarize summarise extract pull file put copy note list highlight compare quote "
                                     "mark tick check attach include keep save star flag review read translate transcribe outline write "
-                                    "draft remind research watch use follow track").split("|"))
+                                    "draft remind research watch follow track").split("|"))
 CREATE_VERBS = frozenset(_inflections("create start make").split("|")) | {"new"}
 # words that change a project's status when the clause names the project ("mark Alpha completed", "Beta is paused")
-STATUS_WORD_RX = re.compile(r"\b(?:complete|completed|done|finished|archived?|archiving|paused?|pausing|iceboxed|icebox|unpaused?|"
-                            r"reactivated?|status)\b", re.I)
+STATUS_VALUE_RX = re.compile(r"^\s*(?:'s)?\s*(?:status\s*)?(?:is\s+|to\s+|as\s+|=\s*|:\s*|->\s*)?(?:now\s+)?"
+                             r"(?:complete|completed|done|finished|archived?|paused?|iceboxed|icebox|unpaused|reactivated|active)\b", re.I)
 SAFE_DONE_RX = re.compile(r"\b(?:done|complete|completed|finished|read)\b", re.I)
+# what a modifier clause may open with ("focus on pricing", "for Beta", "mainly the numbers")
+MODIFIERS = frozenset("for about re especially mainly with including from".split())
+WRITE_OVER_RX = re.compile(r"\bwrit(?:e|es|ing|ten)\s+(?:\S+\s+){0,2}?(?:over|out|off|from\s+scratch)\b", re.I)
 # words a clause may open with when it is a remark, not an act ("it's great", "worth a read")
 OPENERS = frozenset("""this it its it's that these those the a an my our here there great good nice cool interesting useful worth very
-really fyi love wow so see re about for i we tl""".split())
+really fyi love wow so see re about for i we tl complete full quick short brief detailed deep big main best top""".split())
 FILLERS = frozenset("please pls kindly just also then and can could would will you i i'd we need want like to".split())
 # Cyrillic and Greek letters that read as Latin ones
 LOOKALIKES = str.maketrans("аеорсухіјѕԁӏкмнтвАВЕКМНОРСТХІЈЅαορενтκιΑΒΕΖΗΙΚΜΝΟΡΤΥΧ",
@@ -129,7 +132,7 @@ DESTRUCTIVE_TARGET_RX = re.compile(rf"\b(?:{_inflections('delete rename overwrit
 # a verb's object, up to the first preposition: "rename Alpha to Omega" and "move Alpha to Archived" name Alpha
 OBJECT = r"\s+(?:out\s+)?((?:(?!(?:to|with|from|into|onto|as|in|on|by|for|under|until|till)\b)[^\s,;.!?]+\s*){1,8})"
 NAMED_OBJECT_RX = re.compile(rf"\b(?:{NOTE_VERBS}|{_inflections('move')})" + OBJECT, re.I)
-STATUS_OBJECT_RX = re.compile(rf"\b(?:{_inflections('pause archive icebox unpause reactivate')})" + OBJECT, re.I)
+STATUS_OBJECT_RX = re.compile(rf"\b(?:{_inflections('pause archive icebox unpause reactivate complete finish close')})" + OBJECT, re.I)
 CLAUSE_RX = re.compile(r"\s*(?:[,;.!?\n&]|\band\b|\bthen\b|\balso\b)\s*", re.I)
 # content words a reworded instruction may add although the user never wrote them: what it is about, not what to do
 GENERIC_WORDS = frozenset("article post paper thread video page link note piece it this that them the a an my our key main points "
@@ -180,7 +183,8 @@ def classify_from(fragment: str, user_text: str, mail_text: str, fwd_subject: st
     """Where a cited fragment lies: the user's own text, the shared subject only, shared content only, or nowhere."""
     if not norm_text(fragment):
         return "absent"
-    if verbatim_in(strip_links(fragment), strip_links(user_text)):   # a link's slug is never the user's words
+    # verbatim as written, and still verbatim with every link blanked on both sides: a link's slug is never the user's words
+    if verbatim_in(fragment, user_text) and verbatim_in(strip_links(fragment), strip_links(user_text)):
         return "user"
     if fwd_subject and verbatim_in(fragment, fwd_subject):
         return "subject"
@@ -651,6 +655,18 @@ def _names_any(clause: str, names: frozenset[str]) -> bool:
     return False
 
 
+def _sets_status(clause: str, keys: frozenset[str]) -> bool:
+    """A status value right after a project's name: "mark Alpha completed", "set Alpha to paused", "Alpha status paused";
+    never a noun elsewhere ("add status update to Alpha", "complete guide for Alpha")."""
+    spans = list(re.finditer(r"\S+", clause))
+    for i in range(len(spans)):
+        for j in range(i, min(len(spans), i + 8)):
+            name = " ".join(sp.group(0) for sp in spans[i:j + 1]).strip(",;:.!?\"'")
+            if norm_name(name) in keys and STATUS_VALUE_RX.match(clause[spans[j].end():]):
+                return True
+    return False
+
+
 def _safe_clause(clause: str, create: bool = False) -> bool:
     """A clause acts only through a non-destructive verb (create, start, make or new too when the instruction creates a note),
     or is a remark opening with "it's", "worth", …"""
@@ -661,6 +677,10 @@ def _safe_clause(clause: str, create: bool = False) -> bool:
         return True
     if words[0] == "mark":
         return bool(SAFE_DONE_RX.search(clause))
+    if words[0].startswith("writ") and WRITE_OVER_RX.search(clause):   # "write over Widget checklist"
+        return False
+    if words[0] in MODIFIERS or words[:2] == ["focus", "on"]:
+        return True
     return words[0] in SAFE_VERBS or words[0] in OPENERS or (create and words[0] in CREATE_VERBS)
 
 
@@ -670,9 +690,9 @@ def destructive(text: str, has_note: bool, names: frozenset[str] = frozenset(), 
     ``it``/``this``, the object names a note or page in ``names``, or, with a target note named, any such verb. A clause that
     opens "move/put/file this to/under/into/in" is routing: only what follows that opening is read. The whole text, with
     every routing opening taken out, is read too, so a split ("delete, and then also the Widget note") hides no object.
-    Then the safe-verb gate: a clause that names a note or page asks when a destructive word is anywhere in it, or unless it
-    opens with a non-destructive verb (add, append, summarize, …) or is a remark; a clause of an instruction with a target note
-    that names nothing ("focus on pricing") asks only for a destructive word. Read after ``fold_text``."""
+    Then the safe-verb gate: a clause that names a note or page asks when a destructive word is anywhere in it; it, and every
+    clause of an instruction with a target note, asks unless it opens with a non-destructive verb (add, append, summarize, …),
+    a modifier ("focus on", "for", "mainly") or a remark ("it's", "worth"). Read after ``fold_text``."""
     text = fold_text(text)
     whole = CLAUSE_RX.sub(" ", ROUTING_ANY_RX.sub(" ", text))
     for k, clause in enumerate([whole, *_clauses(text)]):
@@ -687,7 +707,7 @@ def destructive(text: str, has_note: bool, names: frozenset[str] = frozenset(), 
         naming = bool(names) and _names_any(clause, names)
         if naming and NOTE_DESTRUCTIVE_RX.search(clause):   # "the Widget checklist should be deleted", "… after wiping everything"
             return True
-        if k and not m and naming and not _safe_clause(clause, create):
+        if k and not m and (has_note or naming) and not _safe_clause(clause, create):
             return True
     return False
 
@@ -706,9 +726,8 @@ def ask_for(cap: dict, cfg: Config, *, index: VaultIndex | None = None) -> str |
         clauses = [ROUTING_ANY_RX.sub(" ", c) for t in (text, said) for c in _clauses(fold_text(t))]   # "archive this under alpha" is routing
         key = owned_key(fold_text(text), cfg.areas) or owned_key(fold_text(said), cfg.areas)
         # "archive Alpha", "pause Beta", "mark Alpha completed", or an owned key in a clause that names a project
-        named_status = any(_names_page(c, keys, STATUS_OBJECT_RX) or (STATUS_WORD_RX.search(c) and _names_any(c, keys))
-                           or (owned_key(c, cfg.areas) and _names_any(c, keys)) for c in clauses)
-        if named_status or (key and (not note or norm_name(note) in page_keys)):
+        named_status = any(_names_page(c, keys, STATUS_OBJECT_RX) or _sets_status(c, keys) for c in clauses)
+        if named_status or key:   # whatever note the instruction targets
             return (f'"{text}" would change a project\'s {key or "status"}, which only a weekly decision line changes. '
                     "Reply with another instruction, or drop.")
         create = bool(ins.get("create"))
@@ -805,9 +824,9 @@ class _Check:
         self.attachments = list(mail["attachments"])
         self.user_lines, _, self.fwd = mail_parts(self.subject, self.body, cfg)
         self.user = "\n".join(self.user_lines)
-        self.whole_lines = {norm_text(BULLET_RX.sub("", URL_RX.sub(" ", ln), count=1)).casefold() for ln in self.user_lines} - {""}
-        self.whole_lines |= {norm_text(seg).casefold() for ln in self.user_lines for seg in SEGMENT_RX.split(URL_RX.sub(" ", ln))} - {""}
-        self.prose = any(_words(URL_RX.sub(" ", ln)) for ln in self.user_lines)
+        self.whole_lines = {norm_text(BULLET_RX.sub("", strip_links(ln), count=1)).casefold() for ln in self.user_lines} - {""}
+        self.whole_lines |= {norm_text(seg).casefold() for ln in self.user_lines for seg in SEGMENT_RX.split(strip_links(ln))} - {""}
+        self.prose = any(_words(strip_links(ln)) for ln in self.user_lines)
         self.mail_text = f"{self.subject}\n{self.body}"
         self.urls = mail_urls(self.subject, self.body)
         self.index = VaultIndex(cfg)
@@ -842,7 +861,7 @@ class _Check:
         if cls != "user":
             self.dropped.append({"what": f'{what} "{norm_text(frm)[:120]}"', "why": "from shared content"})
             return False
-        bare = norm_text(BULLET_RX.sub("", URL_RX.sub(" ", frm), count=1)).strip(" ,:;.!?")
+        bare = norm_text(BULLET_RX.sub("", strip_links(frm), count=1)).strip(" ,:;.!?")
         if not _words(bare) or (len(_words(bare)) < MIN_CITE_WORDS and not self.segment(bare)):
             self.refuse(f"{where}: from must be a whole line or segment of the user's, or at least {MIN_CITE_WORDS} words, got {norm_text(frm)[:80]!r}")
             return False
@@ -852,6 +871,10 @@ class _Check:
             u = clean_url(m.group(0))
             if u not in self.urls:
                 self.refuse(f"{where}: link not in the mail: {u}")
+                return False
+        for m in HOST_PATH_RX.finditer(URL_RX.sub(" ", text)):   # a link written without its scheme: the user's, as written
+            if not verbatim_in(m.group(0), self.user):
+                self.refuse(f"{where}: link not in the user's text: {m.group(0)[:80]}")
                 return False
         if norm_text(text).casefold() != norm_text(frm).casefold():
             said = {_stem(w) for w in _content_words(frm)}
