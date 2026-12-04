@@ -42,8 +42,8 @@ from portfolio_core import CAPTURE_TYPES, CONTROL_RX, Config, Page, PortfolioErr
 from portfolio_ideas import is_evidence_path, is_private, project_block  # noqa: E402
 from portfolio_report import collect_pages  # noqa: E402
 from triage import (  # noqa: E402
-    BULLET_RX, HASHTAG_WORD_RX, IMAGE_LINE_RX, NAME_LINE_RX, PREFIX_RX, SIGNOFF_RX, TAG_RX, URL_RX, _card_url, _grammar_line, _pull_tags,
-    body_kept, clean_body, clean_url, link_cards, parse_many, resolve, route,
+    BULLET_RX, CLIP_EMPTY, HASHTAG_WORD_RX, IMAGE_LINE_RX, NAME_LINE_RX, PREFIX_RX, SIGNOFF_RX, TAG_RX, TODO_TARGET, URL_RX, _card_url,
+    _grammar_line, _pull_tags, body_kept, clean_body, clean_url, link_cards, parse_many, resolve, route,
 )
 
 PLAN_VERSION = 1
@@ -69,10 +69,28 @@ ACTION_VERBS = frozenset("""add append archive ask book buy call cancel change c
 file fill find follow forward investigate link list mark merge message move order overwrite pay ping post publish put read remind remove
 rename renew reply research review schedule send set share sign start submit summarise summarize tag tell text track transfer trash
 update upload verify watch wire write""".split())
-NOTE_DESTRUCTIVE_RX = re.compile(r"\b(?:delet|remov|renam|overwrit|eras|trash)\w*\b", re.I)
+
+
+def _inflections(verbs: str) -> str:
+    """A regex alternation of each verb's own inflections (delete, deletes, deleted, deleting): never a bare prefix, so
+    delegate is not delete and wireless is not wire."""
+    forms: set[str] = set()
+    for v in verbs.split():
+        if v.endswith("y") and v[-2] not in "aeiou":
+            forms |= {v, v[:-1] + "ies", v[:-1] + "ied", v + "ing"}
+        elif v.endswith("e"):
+            forms |= {v, v + "s", v + "d", v[:-1] + "ing"}
+        else:
+            forms |= {v, v + "es" if v.endswith(("sh", "ch", "s", "x")) else v + "s", v + "ed", v + "ing"}
+    return "|".join(sorted(forms, key=len, reverse=True))
+
+
+# verbs that destroy or replace what a page holds; "clear out" and "replace the contents of" are caught by clear and replace
+NOTE_VERBS = _inflections("delete remove rename overwrite erase trash wipe clear empty replace purge discard")
+NOTE_DESTRUCTIVE_RX = re.compile(rf"\b(?:{NOTE_VERBS})\b", re.I)
 # a subject over a bare link that opens with an action verb and points at the link ("summarize this", "add it to my checklist") is
 # the user's ask, not a page title; what it can ask is still bounded by the destructive, owned-key and target-note checks
-ASKS_ABOUT_IT_RX = re.compile(r"^\s*(?:please\s+)?(?:" + "|".join(sorted(ACTION_VERBS)) + r")\w*\b(?=.*\b(?:this|it)\b)", re.I)
+ASKS_ABOUT_IT_RX = re.compile(r"^\s*(?:please\s+)?(?:" + "|".join(sorted(ACTION_VERBS)) + r")\b(?=.*\b(?:this|it)\b)", re.I)
 ROUTING_RX = re.compile(r"^\s*(?:please\s+)?(?:move|put|file)\s+(?:it|this|that)\s+(?:to|under|into|in)\b", re.I)
 IMAGE_GAP = 2      # lines a card's preview may hold between its [image: …] line and its link
 EPS = 1e-9         # difflib ratios are exact fractions; this keeps an inclusive threshold inclusive in floating point
@@ -85,8 +103,17 @@ TAG_NAME_RX = re.compile(r"[A-Za-z][\w/-]*")
 WORD_RX = re.compile(r"[^\W_]+")
 FWD_RX = re.compile(r"\s*fwd?\s*:", re.I)
 PAGE_WORDS = r"(?:page|note|file|task|idea|project|program|clipping|hub|lesson)s?"
-DESTRUCTIVE_RX = re.compile(r"\b(?:delet|remov|renam|mov|overwrit|eras|trash)\w*\s+(?:[\w'-]+\s+){0,3}?" + PAGE_WORDS + r"\b", re.I)
-DESTRUCTIVE_TARGET_RX = re.compile(r"\b(?:delet|renam|overwrit|eras|trash)\w*\s+(?:it|this|that|them)\b", re.I)
+DESTRUCTIVE_RX = re.compile(rf"\b(?:{NOTE_VERBS}|{_inflections('move')})\s+(?:[\w'-]+\s+){{0,3}}?" + PAGE_WORDS + r"\b", re.I)
+DESTRUCTIVE_TARGET_RX = re.compile(rf"\b(?:{_inflections('delete rename overwrite erase trash wipe clear empty replace purge discard')})"
+                                   r"\s+(?:it|this|that|them)\b", re.I)
+# a destructive verb's object, up to the first preposition: "rename Alpha to Omega" names Alpha
+NAMED_OBJECT_RX = re.compile(rf"\b(?:{NOTE_VERBS})\s+(?:out\s+)?((?:(?!(?:to|with|from|into|onto|as|in|on|by|for)\b)[^\s,;.!?]+\s*){{1,8}})", re.I)
+CLAUSE_RX = re.compile(r"\s*(?:[,;.!?\n&]|\band\b|\bthen\b|\balso\b)\s*", re.I)
+# content words a reworded instruction may add although the user never wrote them: what it is about, not what to do
+GENERIC_WORDS = frozenset("article post paper thread video page link note piece it this that them the a an my our key main points "
+                          "summary tl;dr".split())
+SUFFIXES = ("izations", "isations", "ization", "isation", "ations", "ation", "ings", "ing", "ies", "ied", "ers", "er", "ed", "es",
+            "ly", "ize", "ise", "s")
 CREATE_BAD_RX = re.compile(r"[/\\#|()\[\]]|\.\.")
 ARCHIVED_STATUSES = ("archived", "completed")
 
@@ -202,8 +229,10 @@ def mail_parts(subject: str, body: str, cfg: Config) -> tuple[list[str], list[st
     shared = [s for s in shared if s]
     links_only = bool(mail_urls("", body)) and all(_card_url(ln) or SIGNOFF_RX.match(ln.strip()) or NAME_LINE_RX.match(ln.strip())
                                                    for ln in user_lines if ln.strip())
+    card_lines = {norm_text(lines[k]).casefold() for s in spans for k in s} - {""}
     subject_shared = forwarded or (_grammar_line(bare_subject, aliases) is None
-                                   and ((links_only and not ASKS_ABOUT_IT_RX.match(bare_subject)) or any(verbatim_in(bare_subject, s) for s in shared)))
+                                   and ((links_only and not ASKS_ABOUT_IT_RX.match(bare_subject)) or norm_text(bare_subject).casefold() in card_lines
+                                        or any(verbatim_in(bare_subject, s) for s in shared)))
     if subject.strip() and not subject_shared:
         user_lines.insert(0, subject.strip())
     return user_lines, shared, (bare_subject or None) if subject_shared else None
@@ -237,6 +266,7 @@ class VaultIndex:
         self._aliases: dict[Path, frozenset[str]] = {}
         self._private: dict[Path, bool] = {}
         self._pages: list[Page] | None = None
+        self._names: frozenset[str] | None = None
 
     def _read(self, path: Path) -> None:
         try:
@@ -265,6 +295,16 @@ class VaultIndex:
     def under(self, rel: str) -> list[Path]:
         base = (self.cfg.vault / rel).resolve()
         return [p for p in self.paths if p.resolve().is_relative_to(base)]
+
+    def names(self) -> frozenset[str]:
+        """Every name a target note or a project page answers to (``norm_name`` form): basename and aliases."""
+        if self._names is None:
+            keys = set(self.page_keys())
+            keys |= {norm_name(p.stem) for p in self.paths}
+            for p in self.targets:
+                keys |= self.aliases(p)
+            self._names = frozenset(keys)
+        return self._names
 
     def page_keys(self) -> set[str]:
         """Every name a project or program page answers to: basename, basename without prefix, aliases (``norm_name`` form)."""
@@ -514,7 +554,7 @@ def owned_key(text: str, areas: list[str]) -> str | None:
     """The owned project key an instruction would set, or None. The key word must sit next to a value or an assignment
     (``status to paused``, ``milestone: M2``, ``area work``, ``set the program``), within one sentence."""
     area_words = "|".join(re.escape(a) for a in areas) or "personal|family|work"
-    for rx in (rf"\b(status_since|status|milestone|program|area)\s*(?:to\b|=|:|->)",
+    for rx in (r"\b(status_since|status|milestone|program|area)\s*(?:to\b|=|:|->)",
                rf"\b(area)\s+(?:{area_words})\b",
                r"\b(?:set|change|update|switch)\s+(?:the\s+|its\s+|[\w'-]+(?:'s)?\s+){0,2}(status_since|status|milestone|program|area)\b",
                r"\b(?:pause|archive|icebox|unpause|reactivate)\s+(?:the\s+)?(?:project|program)\b"):
@@ -525,13 +565,35 @@ def owned_key(text: str, areas: list[str]) -> str | None:
     return None
 
 
-def destructive(text: str, has_note: bool) -> bool:
-    """A page-level delete, remove, rename, move or overwrite: the verb's object is a page word within three words, or the
-    verb (delete, rename, overwrite, erase, trash) points at ``it``/``this``; with a target note named, any delete, remove,
-    rename, overwrite, erase or trash verb. "Move this under beta" is routing, never destructive."""
-    if ROUTING_RX.match(text):
-        return False
-    return bool(DESTRUCTIVE_RX.search(text) or DESTRUCTIVE_TARGET_RX.search(text) or (has_note and NOTE_DESTRUCTIVE_RX.search(text)))
+def _names_page(clause: str, names: frozenset[str]) -> bool:
+    """A destructive verb's object, or any run of its words, is the name of a note or page ("rename Alpha to Omega")."""
+    for m in NAMED_OBJECT_RX.finditer(clause):
+        words = m.group(1).split()
+        for i in range(len(words)):
+            for j in range(i + 1, len(words) + 1):
+                span = " ".join(words[i:j])
+                if all(w.casefold() in GENERIC_WORDS or w.casefold() in TIE_STOP_WORDS for w in words[i:j]):
+                    continue
+                if norm_name(span) in names:
+                    return True
+    return False
+
+
+def destructive(text: str, has_note: bool, names: frozenset[str] = frozenset()) -> bool:
+    """A page-level delete, remove, rename, move, overwrite, wipe, clear, empty, replace, purge or discard, read clause by
+    clause (split at , ; . ! ? and, then, also): the verb's object is a page word within three words, the verb points at
+    ``it``/``this``, the object names a note or page in ``names``, or, with a target note named, any such verb. A clause that
+    opens "move/put/file this to/under/into/in" is routing: only what follows that opening is read."""
+    for clause in CLAUSE_RX.split(text):
+        m = ROUTING_RX.match(clause)
+        if m:
+            clause = clause[m.end():]
+        if not clause.strip():
+            continue
+        if (DESTRUCTIVE_RX.search(clause) or DESTRUCTIVE_TARGET_RX.search(clause) or (has_note and NOTE_DESTRUCTIVE_RX.search(clause))
+                or (names and _names_page(clause, names))):
+            return True
+    return False
 
 
 def ask_for(cap: dict, cfg: Config, *, index: VaultIndex | None = None) -> str | None:
@@ -539,11 +601,11 @@ def ask_for(cap: dict, cfg: Config, *, index: VaultIndex | None = None) -> str |
     overwrites a page, or that sets a project's owned key, read from its text and its ``from``, whatever ``create`` says), Q3
     (two notes match), Q1 (no such note) and Q2 (a to-do no page takes), in that order."""
     index = index or VaultIndex(cfg)
-    page_keys = index.page_keys()
+    page_keys, names = index.page_keys(), index.names()
     for ins in cap.get("instructions") or []:
         text, said = ins["text"], ins.get("from") or ""
         note = ins.get("note")
-        if destructive(text, bool(note)) or destructive(said, bool(note)):
+        if destructive(text, bool(note), names) or destructive(said, bool(note), names):
             return f'"{text}" would delete or rename a page, which I only do when you do it by hand. Reply with another instruction, or drop.'
         key = owned_key(text, cfg.areas) or owned_key(said, cfg.areas)
         if key and (not note or norm_name(note) in page_keys):
@@ -592,15 +654,43 @@ def _content_words(s: str) -> list[str]:
     return [w for w in _words(URL_RX.sub(" ", s)) if len(w) >= 3 and w not in TIE_STOP_WORDS]
 
 
+def _stem(w: str) -> str:
+    """A word's inflectional stem: at most two suffixes off (s, es, ed, ing, er, ly, ize, ise, ation, …), then a final e or y
+    and a doubled last consonant; never shorter than three letters. Buys, buying and buyer share "buy"; summarize, summary
+    and summaries share "summar"; delegate and delete, wireless and wire, transcript and transfer stay apart."""
+    w = w.casefold().replace("’", "'")
+    if w.endswith("'s"):
+        w = w[:-2]
+    for _ in range(2):
+        for suf in SUFFIXES:
+            if w.endswith(suf) and len(w) - len(suf) >= 3 and not (suf == "s" and w.endswith(("ss", "us", "is"))):
+                w = w[:-len(suf)]
+                break
+        else:
+            break
+    if len(w) > 3 and w[-1] in "ey":
+        w = w[:-1]
+    if len(w) > 3 and w[-1] == w[-2] and w[-1] not in "aeiou":
+        w = w[:-1]
+    return w
+
+
 def _same_word(a: str, b: str) -> bool:
-    """Two words agree when equal, when the shorter (three letters or more) starts the longer (buy, buying), or when they share
-    their first four letters (summarize, summary)."""
-    short, long_ = sorted((a, b), key=len)
-    return a == b or (len(short) >= 3 and long_.startswith(short)) or (len(short) >= 4 and a[:4] == b[:4])
+    """Two words agree when their inflectional stems are equal."""
+    return _stem(a) == _stem(b)
+
+
+VERB_STEMS = frozenset(_stem(v) for v in ACTION_VERBS)
 
 
 def _is_verb(w: str) -> bool:
-    return any(_same_word(w, v) for v in ACTION_VERBS)
+    return _stem(w) in VERB_STEMS
+
+
+def _generic(w: str) -> bool:
+    """One of the generic object words, as written or in the plural: "summary" is, "summarize" is not."""
+    w = w.casefold()
+    return w in GENERIC_WORDS or (w.endswith("s") and w[:-1] in GENERIC_WORDS)
 
 
 class _Check:
@@ -638,10 +728,11 @@ class _Check:
             return None
         return cls
 
-    def own_words(self, where: str, what: str, frm, text: str | None = None) -> bool:
+    def own_words(self, where: str, what: str, frm, text: str | None = None, also: str = "") -> bool:
         """An instruction, task, remark or question: its ``from`` must be the user's own words (else it is dropped as shared), a
-        whole line of them or at least three words, never a bare link; its text's content words must come from that ``from``
-        and any link in it from the mail (else the plan is refused)."""
+        whole line of them or at least three words, never a bare link; every content word of its text must be the user's (by
+        stem; ``also`` adds the matched note's name), every action verb in it must be in that ``from``, a few generic object
+        words (article, post, summary, …) may be added, and any link in it must be the mail's (else the plan is refused)."""
         cls = self.where_from(where, frm)
         if cls is None:
             return False
@@ -660,11 +751,9 @@ class _Check:
                 self.refuse(f"{where}: link not in the mail: {u}")
                 return False
         if norm_text(text).casefold() != norm_text(frm).casefold():
-            said, words = _content_words(frm), _content_words(text)
-            verbs = [w for w in words if _is_verb(w)]
-            loose = [w for w in verbs if not any(_same_word(w, x) for x in said)]
-            if not verbs and words and not any(_same_word(w, x) for w in words for x in said):
-                loose = words
+            said = {_stem(w) for w in _content_words(frm)}
+            own = said | {_stem(w) for w in _content_words(f"{self.user}\n{also}")}
+            loose = [w for w in _content_words(text) if not _generic(w) and _stem(w) not in (said if _is_verb(w) else own)]
             if loose:
                 self.refuse(f"{where}: text not tied to its from (not in it: {', '.join(loose[:5])})")
                 return False
@@ -784,7 +873,18 @@ class _Check:
         if create and not note:
             self.refuse(f"{w}: create needs the new note's name")
             return None
-        if not self.own_words(w, "instruction", ins.get("from"), text):
+        frm = ins.get("from")
+        said = {_stem(x) for x in _content_words(frm)} if isinstance(frm, str) else set()
+        named = [_stem(x) for x in _content_words(note or "") if not _generic(x) and x not in STOP_WORDS]
+        unmatched = bool(note) and not any(x in said for x in named)
+        also = ""
+        if note and not create and not unmatched:   # a reworded text may use the full name of the note the user named
+            hit = find_note(self.cfg, note, index=self.index)
+            also = hit.stem if isinstance(hit, Path) else note
+        if not self.own_words(w, "instruction", frm, text, also=also):
+            return None
+        if create and (unmatched or not all(x in said for x in named)):
+            self.refuse(f"{w}: a new note's name must be words the user wrote, got {norm_text(note)!r}")
             return None
         if create and not CREATE_VERB_RX.search(ins["from"]):
             self.refuse(f"{w}: create needs the user to say create, start, make or new")
@@ -792,8 +892,6 @@ class _Check:
         if create and not creatable(note, self.index):
             self.refuse(f"{w}: {norm_text(note)!r} cannot be a new note's name (an agent file, or a note already called that)")
             return None
-        said = _content_words(ins["from"])
-        unmatched = bool(note) and not any(_same_word(x, y) for x in _content_words(note) for y in said)
         if note and not create and not unmatched:
             hit = find_note(self.cfg, note, notes=notes, index=self.index)
             note = hit.stem if isinstance(hit, Path) else note
@@ -922,6 +1020,11 @@ class _Check:
         got, want = (r.type, r.url, set(r.tags), project), (cap["type"], url, set(cap["tags"]) | set(dictated), cap["project"])
         if got != want:
             self.refuse(f"{where}: the line {cap['subject']!r} reads back as {got}, not {want}")
+            return False
+        expected = ((r.held_code == CLIP_EMPTY and cap["type"] == "clip" and not cap["url"])   # a body clip: the body is not on the line
+                    or (r.held_code == TODO_TARGET and cap["type"] == "todo" and not cap["project"]))   # asked about (Q2)
+        if r.held_code and not expected:
+            self.refuse(f"{where}: the line {cap['subject']!r} would be held ({r.held_code})")
             return False
         return True
 
