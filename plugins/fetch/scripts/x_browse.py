@@ -136,6 +136,28 @@ COLLECT_IDS_JS = (
 )
 
 
+# Same article permalink rule as COLLECT_IDS_JS, but returns "author/id" so the
+# caller can drop reposts (a repost's permalink carries the original author).
+COLLECT_LINKS_JS = (
+    "JSON.stringify(Array.from(document.querySelectorAll('article'))"
+    ".map(a=>{const links=Array.from(a.querySelectorAll('a[href*=\"/status/\"]'));"
+    "let l=links.find(x=>x.querySelector('time'))||links[0];"
+    "const m=l&&l.getAttribute('href').match(/^\\/([^/]+)\\/status\\/(\\d+)/);"
+    "return m?m[1]+'/'+m[2]:null;})"
+    ".filter(Boolean))"
+)
+
+
+def collect_status_links() -> list:
+    """"author/id" of every article currently rendered. Empty list on parse failure."""
+    import json
+    raw = js(COLLECT_LINKS_JS)
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+
+
 def collect_status_ids() -> list:
     """Status IDs of articles currently rendered. Empty list on parse failure."""
     import json

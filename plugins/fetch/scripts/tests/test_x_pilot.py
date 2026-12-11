@@ -93,7 +93,7 @@ def test_challenge_mid_scroll_hard_stops(tmp_path):
     result, fb, clk = _run(pages, [["100"], ["101"]], tmp_path, max_posts=50, max_ticks=5)
     assert result["outcome"] == "aborted" and result["reason"] == "challenge"
     assert result["hard_stop"] is True
-    assert len(clk.dwells) >= 2                       # governed before stopping
+    assert len(clk.dwells) >= 1                       # governed before stopping (open tab reused: no load dwell)
 
 def test_rate_limit_backs_off_then_recovers(tmp_path):
     # tick1 shows rate_limited, backoff re-probe shows normal -> continue to cap
@@ -179,3 +179,112 @@ def test_backtrack_occurs_over_many_ticks(tmp_path):
     # a backtrack is a negative scroll_by; assert at least one happened
     assert result["events"]["backtracks"] >= 1
     assert any(px < 0 for px in fb.scroll_calls)
+
+
+class LinkBrowser(FakeBrowser):
+    """FakeBrowser that renders author-qualified links ("author/id"), as a profile with reposts does."""
+    def collect_status_links(self):
+        return self._id_batches.pop(0) if self._id_batches else []
+    def collect_status_ids(self):
+        raise AssertionError("pilot must prefer collect_status_links when the browser offers it")
+
+
+def _run_links(batches, tmp_path, **kw):
+    clk = FakeClock()
+    fb = LinkBrowser([NORMAL] * 200, batches)
+    result = governed_pilot("vedanjanam", str(tmp_path), "2026-08-16", CFG,
+                            browser=fb, clock=clk.now, sleep=clk.sleep, **kw)
+    return result, fb
+
+
+def test_reposts_of_other_authors_are_not_catalogued(tmp_path):
+    batches = [["vedanjanam/100", "someoneelse/900"], ["VedAnjanam/101"]]
+    result, _ = _run_links(batches, tmp_path, max_posts=50, max_ticks=3)
+    assert result["collected"] == ["100", "101"]
+
+
+def test_stall_ticks_stops_at_end_of_timeline(tmp_path):
+    batches = [["vedanjanam/100"], ["vedanjanam/100"], [], []]
+    result, fb = _run_links(batches, tmp_path, max_posts=50, max_ticks=40, stall_ticks=3)
+    assert result["outcome"] == "end_of_timeline"
+    assert len(fb.scroll_calls) == 3  # stops after three consecutive scrolls reveal nothing new
+
+
+def test_end_of_timeline_marks_enumeration_complete(tmp_path):
+    from x_state import ArchiveState
+    _run_links([["vedanjanam/100"]], tmp_path, max_posts=50, max_ticks=40, stall_ticks=2)
+    assert ArchiveState(str(tmp_path / "vedanjanam")).read_manifest()["enumeration_complete"] is True
+
+
+def test_resume_skips_posts_already_catalogued(tmp_path):
+    from x_state import ArchiveState
+    _run_links([["vedanjanam/100", "vedanjanam/101"]], tmp_path, max_posts=50, max_ticks=1)
+    result, _ = _run_links([["vedanjanam/100", "vedanjanam/101"], ["vedanjanam/102"]],
+                           tmp_path, max_posts=50, max_ticks=40, stall_ticks=2)
+    ids = [p["status_id"] for p in ArchiveState(str(tmp_path / "vedanjanam")).read_posts()]
+    assert ids == ["100", "101", "102"]
+    assert result["new_this_run"] == 1
+    assert result["collected"] == ["100", "101", "102"]
+
+
+def test_known_posts_at_top_do_not_count_as_stall(tmp_path):
+    _run_links([["vedanjanam/100"], ["vedanjanam/101"]], tmp_path, max_posts=50, max_ticks=2)
+    # resume: the first two ticks show only known posts, but they are new to this run's scroll
+    result, _ = _run_links([["vedanjanam/100"], ["vedanjanam/101"], ["vedanjanam/102"]],
+                           tmp_path, max_posts=50, max_ticks=40, stall_ticks=1)
+    assert "102" in result["collected"]
+
+
+class WanderingBrowser(LinkBrowser):
+    """The tab leaves the profile once (a stray click) after the first scroll."""
+    def __init__(self, *a, away_after=1, **kw):
+        super().__init__(*a, **kw)
+        self._scrolls_until_away = away_after
+        self._away = False
+    def scroll_by(self, pixels):
+        super().scroll_by(pixels)
+        self._scrolls_until_away -= 1
+        if self._scrolls_until_away == 0:
+            self._away = True
+    def current_url(self):
+        return "https://x.com/someone/status/1" if self._away else "https://x.com/vedanjanam"
+    def goto(self, url):
+        super().goto(url)
+        self._away = False
+
+
+def test_navigated_away_returns_to_profile_and_does_not_end_timeline(tmp_path):
+    clk = FakeClock()
+    # after the return the timeline restarts at the top: 100 again (fresh to the rescan), then 101
+    batches = [["vedanjanam/100"], ["vedanjanam/100"], ["vedanjanam/101"]]
+    fb = WanderingBrowser([NORMAL] * 50, batches)
+    result = governed_pilot("vedanjanam", str(tmp_path), "2026-08-16", CFG, browser=fb,
+                            clock=clk.now, sleep=clk.sleep, max_posts=50, max_ticks=40, stall_ticks=2)
+    assert fb.gotos == ["https://x.com/vedanjanam"]  # profile already open at start: only the return loads it
+    assert result["events"]["renavigations"] == 1
+    assert "101" in result["collected"]
+
+
+def test_navigated_away_too_often_aborts(tmp_path):
+    clk = FakeClock()
+    class AlwaysAway(WanderingBrowser):
+        def goto(self, url):
+            self.gotos.append(url)
+    fb = AlwaysAway([NORMAL] * 50, [["vedanjanam/100"]] * 10)
+    result = governed_pilot("vedanjanam", str(tmp_path), "2026-08-16", CFG, browser=fb,
+                            clock=clk.now, sleep=clk.sleep, max_posts=50, max_ticks=40,
+                            stall_ticks=8, max_renavigations=2)
+    assert result["outcome"] == "aborted" and result["reason"] == "navigated_away"
+
+
+def test_open_profile_tab_is_reused_not_reloaded(tmp_path):
+    result, fb, clk = _run([NORMAL] * 10, [["100"]], tmp_path, max_posts=1, max_ticks=2)
+    assert fb.gotos == []
+    assert result["events"]["reused_open_page"] is True
+
+
+def test_other_page_at_start_loads_the_profile(tmp_path):
+    elsewhere = ("https://x.com/home", "just ordinary tweets here")
+    result, fb, clk = _run([elsewhere, elsewhere] + [NORMAL] * 10, [["100"]], tmp_path, max_posts=1, max_ticks=2)
+    assert fb.gotos == ["https://x.com/vedanjanam"]
+    assert result["events"]["reused_open_page"] is False
